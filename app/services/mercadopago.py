@@ -735,7 +735,6 @@ def create_checkout(
             "pending": f"{base_url}/payments/return/pending?booking_id={booking.id}",
         }
         preference_data["auto_return"] = "approved"
-        preference_data["notification_url"] = f"{base_url}/payments/webhook"
 
     try:
         result = sdk.preference().create(preference_data)
