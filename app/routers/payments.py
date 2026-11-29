@@ -158,6 +158,7 @@ def get_payment_by_booking(
             include={
                 "id", "booking_id", "walk_id",
                 "walker_earnings", "status",
+                "financial_origin",
                 "created_at", "updated_at",
                 "approved_at", "released_at",
             },

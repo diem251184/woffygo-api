@@ -17,6 +17,7 @@ class PaymentResponse(BaseModel):
     platform_fee: Decimal
     walker_earnings: Decimal
     status: PaymentStatus
+    financial_origin: str | None = None
     mp_preference_id: str | None = None
     mp_payment_id: str | None = None
     mp_status_detail: str | None = None

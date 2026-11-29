@@ -2149,3 +2149,174 @@ def _transport_receipt_financial_result(
             return "RELEASED"
 
         return "FINANCIAL_REVIEW_REQUIRED"
+
+
+def _walk_receipt_result(
+    db: Session,
+    booking_id: int,
+    owner,
+    *,
+    process: bool = False,
+) -> str:
+    """
+    Reuse the protected financial evaluator without
+    changing the existing release policy.
+    """
+    try:
+        return _transport_receipt_financial_result(
+            db,
+            booking_id,
+            owner,
+            process=process,
+        )
+    except Exception as exc:
+        db.rollback()
+        print(
+            "[walk_receipt] Financial evaluation:",
+            type(exc).__name__,
+        )
+        return "FINANCIAL_REVIEW_REQUIRED"
+
+
+@router.post("/{booking_id}/walk-receipt")
+def confirm_walk_receipt(
+    booking_id: int,
+    current_user: User = Depends(
+        require_role(UserRole.OWNER)
+    ),
+    db: Session = Depends(get_db),
+):
+    from fastapi.responses import JSONResponse
+
+    booking = (
+        db.query(Booking)
+        .filter(Booking.id == booking_id)
+        .populate_existing()
+        .with_for_update()
+        .one_or_none()
+    )
+
+    if (
+        booking is None
+        or booking.owner_id != current_user.id
+    ):
+        raise HTTPException(
+            status_code=404,
+            detail="Reserva no encontrada",
+        )
+
+    now = datetime.now(timezone.utc)
+
+    if (
+        booking.service_type != ServiceType.WALK
+        or booking.status != BookingStatus.COMPLETED
+        or booking.provider_id is None
+        or booking.started_at is None
+        or booking.finished_at is None
+        or booking.finished_at < booking.started_at
+        or booking.finished_at > now
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="El paseo no figura como completado",
+        )
+
+    newly_confirmed = (
+        booking.walk_owner_received_at is None
+    )
+
+    if newly_confirmed:
+        booking.walk_owner_received_at = now
+
+    result = {
+        "booking_id": booking.id,
+        "receipt_confirmed": True,
+        "owner_received_at": (
+            booking.walk_owner_received_at.isoformat()
+        ),
+    }
+
+    # Persist physical receipt independently from
+    # any subsequent financial operation.
+    db.commit()
+
+    result["financial_result"] = _walk_receipt_result(
+        db,
+        booking_id,
+        current_user,
+        process=newly_confirmed,
+    )
+
+    return JSONResponse(
+        content=result,
+        headers={"Cache-Control": "no-store, private"},
+    )
+
+
+@router.get("/{booking_id}/walk-receipt")
+def get_walk_receipt(
+    booking_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from fastapi.responses import JSONResponse
+
+    booking = db.get(Booking, booking_id)
+
+    if booking is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Reserva no encontrada",
+        )
+
+    is_owner = (
+        current_user.role == UserRole.OWNER
+        and booking.owner_id == current_user.id
+    )
+
+    is_provider = (
+        current_user.role == UserRole.WALKER
+        and booking.provider_id == current_user.id
+    )
+
+    if not (is_owner or is_provider):
+        raise HTTPException(
+            status_code=404,
+            detail="Reserva no encontrada",
+        )
+
+    if booking.service_type != ServiceType.WALK:
+        raise HTTPException(
+            status_code=409,
+            detail="Recepcion no disponible",
+        )
+
+    received_at = (
+        booking.walk_owner_received_at
+        if booking.status == BookingStatus.COMPLETED
+        else None
+    )
+
+    result = {
+        "booking_id": booking.id,
+        "receipt_confirmed": received_at is not None,
+        "owner_received_at": (
+            received_at.isoformat()
+            if received_at is not None
+            else None
+        ),
+        "financial_result": "NOT_APPLICABLE",
+    }
+
+    if is_owner and received_at is not None:
+        result["financial_result"] = _walk_receipt_result(
+            db,
+            booking_id,
+            current_user,
+            process=False,
+        )
+
+    return JSONResponse(
+        content=result,
+        headers={"Cache-Control": "no-store, private"},
+    )

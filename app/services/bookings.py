@@ -1266,18 +1266,76 @@ def finish_booking(
     db.refresh(booking)
 
     try:
-        if is_transport:
-            notification_title = "Traslado completado"
-            notification_body = (
-                "El prestador informo la entrega de tu "
-                "mascota en el destino. Confirma la recepcion."
+        # Informational only: payment origin never authorizes release.
+        notification_payment = (
+            db.query(Payment)
+            .filter(Payment.booking_id == booking.id)
+            .limit(2)
+            .all()
+        )
+
+        payment_for_notice = (
+            notification_payment[0]
+            if len(notification_payment) == 1
+            else None
+        )
+
+        payment_origin = getattr(
+            payment_for_notice, "financial_origin", None
+        )
+
+        payment_origin = getattr(
+            payment_origin, "value", payment_origin
+        )
+
+        payment_approved = (
+            payment_for_notice is not None
+            and payment_for_notice.status == PaymentStatus.APPROVED
+        )
+
+        notification_title = (
+            "Traslado completado"
+            if is_transport
+            else "Servicio completado"
+        )
+
+        notification_body = (
+            "El prestador informo la entrega de tu mascota "
+            "en el destino. Confirma la recepcion."
+            if is_transport
+            else "El prestador informo que el paseo ha finalizado."
+        )
+
+        if payment_origin == "TEST":
+            notification_title = (
+                "Traslado de prueba completado"
+                if is_transport
+                else "Paseo de prueba completado"
             )
+            notification_body += (
+                " No se liberaran fondos reales."
+            )
+
+        elif payment_origin == "UNVERIFIED":
+            notification_body += (
+                " El pago requiere revision antes de "
+                "cualquier liberacion de fondos."
+            )
+
+        elif payment_origin == "REAL" and payment_approved:
+            if not is_transport:
+                notification_body += (
+                    " Confirma la recepcion."
+                )
+
+            notification_body += (
+                " La liberacion del pago esta sujeta "
+                "a las condiciones de seguridad."
+            )
+
         else:
-            notification_title = "Servicio completado"
-            notification_body = (
-                "Tu mascota est\u00e1 de regreso. "
-                "Por favor confirma la entrega "
-                "para liberar el pago."
+            notification_body += (
+                " Consulta los detalles de la reserva."
             )
 
         push.send_to_user(
