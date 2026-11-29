@@ -42,6 +42,12 @@ class BookingQuoteResponse(BaseModel):
 class BookingStatusUpdateRequest(BaseModel):
     status: BookingStatus
     reason: str | None = None
+    walk_early_finish_reason: str | None = Field(
+        default=None, max_length=40
+    )
+    walk_early_finish_note: str | None = Field(
+        default=None, max_length=500
+    )
 
     # Required by the service for transport completion.
     # SecretStr prevents accidental representation of PIN.
@@ -87,6 +93,10 @@ class BookingResponse(BaseModel):
     updated_at: datetime
     flagged_for_review: bool
     flag_reason: str | None
+    walk_early_finish_reason: str | None = None
+    walk_early_finish_note: str | None = None
+    walk_early_review_resolved_at: datetime | None = None
+    walk_early_review_resolution: str | None = None
     distance_meters: Decimal | None
     pets: list[PetResponse] = []
     pet_conditions_at_request: list[BookingPetConditionsAtRequest] = Field(

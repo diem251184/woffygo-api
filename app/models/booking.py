@@ -104,6 +104,26 @@ class Booking(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     walk_owner_received_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # Independent early WALK completion evidence.
+    walk_early_finish_reason: Mapped[str | None] = mapped_column(
+        String(40), nullable=True
+    )
+    walk_early_finish_note: Mapped[str | None] = mapped_column(
+        String(500), nullable=True
+    )
+    walk_early_review_resolved_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    walk_early_review_resolved_by_id: Mapped[int | None] = mapped_column(
+        Integer, nullable=True
+    )
+    walk_early_review_resolution: Mapped[str | None] = mapped_column(
+        String(32), nullable=True
+    )
+    walk_early_review_resolution_note: Mapped[str | None] = mapped_column(
+        String(500), nullable=True
+    )
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(

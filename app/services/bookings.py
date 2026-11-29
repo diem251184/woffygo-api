@@ -1107,11 +1107,104 @@ def start_booking(db: Session, provider: User, booking_id: int) -> Booking:
     return booking
 
 
+def _validate_walk_completion(
+    booking,
+    finished_at,
+    reason=None,
+    note=None,
+):
+    allowed_reasons = {
+        "VETERINARY_EMERGENCY",
+        "PET_HEALTH",
+        "SAFETY_RISK",
+        "UNSAFE_WEATHER",
+        "OWNER_REQUEST",
+        "PROVIDER_EMERGENCY",
+        "OTHER",
+    }
+
+    if (
+        booking.started_at is None
+        or booking.started_at.tzinfo is None
+        or finished_at.tzinfo is None
+        or finished_at < booking.started_at
+        or type(booking.duration_minutes) is not int
+        or booking.duration_minutes <= 0
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="No se pudo acreditar la duracion del paseo",
+        )
+
+    elapsed = (
+        finished_at - booking.started_at
+    ).total_seconds()
+
+    required = booking.duration_minutes * 60
+
+    if reason is not None:
+        if (
+            not isinstance(reason, str)
+            or reason not in allowed_reasons
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="Motivo de finalizacion no valido",
+            )
+
+    if note is not None:
+        if not isinstance(note, str):
+            raise HTTPException(
+                status_code=422,
+                detail="Explicacion no valida",
+            )
+
+        note = note.strip() or None
+
+        if note is not None and len(note) > 500:
+            raise HTTPException(
+                status_code=422,
+                detail="La explicacion supera el limite permitido",
+            )
+
+    if elapsed >= required:
+        # Time may have expired while the provider
+        # was selecting an early completion reason.
+        return None, None
+
+    if reason is None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "WALK_EARLY_FINISH_REASON_REQUIRED",
+                "message": (
+                    "El paseo aun no cumplio la duracion contratada. "
+                    "Indica un motivo de finalizacion anticipada."
+                ),
+                "elapsed_seconds": int(elapsed),
+                "remaining_seconds": max(
+                    1,
+                    int(required - elapsed + 0.999999)
+                ),
+            },
+        )
+
+    if reason == "OTHER" and not note:
+        raise HTTPException(
+            status_code=422,
+            detail="Debes explicar el motivo de finalizacion",
+        )
+
+    return reason, note
+
+
 def finish_booking(
     db: Session,
     provider: User,
     booking_id: int,
     delivery_pin: str | None = None,
+    walk_early_finish_reason: str | None = None,
+    walk_early_finish_note: str | None = None,
 ) -> Booking:
     from app.services.transport_arrival import (
         evaluate_transport_arrival,
@@ -1159,7 +1252,29 @@ def finish_booking(
         booking.service_type == ServiceType.TRANSPORT
     )
 
+    if booking.service_type == ServiceType.WALK:
+        if booking.status != BookingStatus.IN_PROGRESS:
+            raise HTTPException(
+                status_code=409,
+                detail="El paseo no esta en curso",
+            )
+
+    elif not is_transport:
+        raise HTTPException(
+            status_code=409,
+            detail="Tipo de servicio no compatible",
+        )
+
     if is_transport:
+        if (
+            walk_early_finish_reason is not None
+            or walk_early_finish_note is not None
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="Motivo anticipado no aplicable al traslado",
+            )
+
         if booking.status != BookingStatus.IN_PROGRESS:
             raise HTTPException(
                 status_code=409,
@@ -1237,8 +1352,21 @@ def finish_booking(
             credential,
         )
 
+    finished_at = _now()
+
+    if not is_transport:
+        early_reason, early_note = _validate_walk_completion(
+            booking,
+            finished_at,
+            walk_early_finish_reason,
+            walk_early_finish_note,
+        )
+
+        booking.walk_early_finish_reason = early_reason
+        booking.walk_early_finish_note = early_note
+
     booking.status = BookingStatus.COMPLETED
-    booking.finished_at = _now()
+    booking.finished_at = finished_at
 
     profile = (
         db.query(WalkerProfile)
@@ -1337,6 +1465,27 @@ def finish_booking(
             notification_body += (
                 " Consulta los detalles de la reserva."
             )
+
+        if (
+            not is_transport
+            and booking.walk_early_finish_reason is not None
+        ):
+            notification_title = "Paseo finalizado anticipadamente"
+
+            notification_body = (
+                "El prestador informo una finalizacion anticipada. "
+                "Consulta el motivo y confirma la recepcion "
+                "de tu mascota cuando corresponda. "
+                "El resultado financiero requiere revision."
+            )
+
+            if payment_origin == "TEST":
+                notification_title = (
+                    "Paseo de prueba finalizado anticipadamente"
+                )
+                notification_body += (
+                    " No se liberaran fondos reales."
+                )
 
         push.send_to_user(
             db,

@@ -1194,6 +1194,18 @@ def update_status(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    if (
+        payload.status != BookingStatus.COMPLETED
+        and (
+            payload.walk_early_finish_reason is not None
+            or payload.walk_early_finish_note is not None
+        )
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Motivo anticipado fuera de la finalizacion",
+        )
+
     if payload.status == BookingStatus.ACCEPTED:
         b = accept_booking(db, current_user, booking_id)
     elif payload.status == BookingStatus.IN_PROGRESS:
@@ -1207,6 +1219,12 @@ def update_status(
                 payload.delivery_pin.get_secret_value()
                 if payload.delivery_pin is not None
                 else None
+            ),
+            walk_early_finish_reason=(
+                payload.walk_early_finish_reason
+            ),
+            walk_early_finish_note=(
+                payload.walk_early_finish_note
             ),
         )
     elif payload.status == BookingStatus.CANCELLED:
@@ -2315,6 +2333,424 @@ def get_walk_receipt(
             current_user,
             process=False,
         )
+
+    return JSONResponse(
+        content=result,
+        headers={"Cache-Control": "no-store, private"},
+    )
+
+
+
+from pydantic import BaseModel as _WalkReviewBaseModel
+from pydantic import Field as _WalkReviewField
+from typing import Literal as _WalkReviewLiteral
+
+
+class WalkEarlyReviewRequest(_WalkReviewBaseModel):
+    resolution: _WalkReviewLiteral[
+        "RELEASE_AUTHORIZED",
+        "REFUND_CONFIRMED",
+    ]
+    note: str = _WalkReviewField(
+        min_length=10,
+        max_length=500,
+    )
+
+
+def _walk_early_review_payload(booking):
+    return {
+        "booking_id": booking.id,
+        "owner_id": booking.owner_id,
+        "provider_id": booking.provider_id,
+        "duration_minutes": booking.duration_minutes,
+        "started_at": (
+            booking.started_at.isoformat()
+            if booking.started_at is not None
+            else None
+        ),
+        "finished_at": (
+            booking.finished_at.isoformat()
+            if booking.finished_at is not None
+            else None
+        ),
+        "elapsed_seconds": (
+            (
+                booking.finished_at - booking.started_at
+            ).total_seconds()
+            if booking.started_at is not None
+            and booking.finished_at is not None
+            else None
+        ),
+        "early_finish_reason": (
+            booking.walk_early_finish_reason
+        ),
+        "early_finish_note": (
+            booking.walk_early_finish_note
+        ),
+        "review_pending": (
+            booking.walk_early_finish_reason is not None
+            and booking.walk_early_review_resolved_at is None
+        ),
+        "resolution": (
+            booking.walk_early_review_resolution
+        ),
+        "resolution_note": (
+            booking.walk_early_review_resolution_note
+        ),
+        "resolved_by_id": (
+            booking.walk_early_review_resolved_by_id
+        ),
+        "resolved_at": (
+            booking.walk_early_review_resolved_at.isoformat()
+            if booking.walk_early_review_resolved_at is not None
+            else None
+        ),
+    }
+
+
+@router.get("/{booking_id}/walk-early-review")
+def get_walk_early_review(
+    booking_id: int,
+    current_user: User = Depends(
+        require_role(UserRole.ADMIN)
+    ),
+    db: Session = Depends(get_db),
+):
+    from fastapi.responses import JSONResponse
+
+    if current_user.role != UserRole.ADMIN:
+        raise HTTPException(
+            status_code=403,
+            detail="Acceso administrativo requerido",
+        )
+
+    booking = db.get(Booking, booking_id)
+
+    if (
+        booking is None
+        or booking.service_type != ServiceType.WALK
+        or booking.walk_early_finish_reason is None
+    ):
+        raise HTTPException(
+            status_code=404,
+            detail="Revision anticipada no encontrada",
+        )
+
+    return JSONResponse(
+        content=_walk_early_review_payload(booking),
+        headers={"Cache-Control": "no-store, private"},
+    )
+
+
+def _assert_walk_refund_evidence(
+    db,
+    booking,
+    payment,
+    now,
+):
+    from app.models.payment import PaymentStatus
+    from app.models.payment_attempt import PaymentAttempt
+    from app.models.payment_attempt_charge import PaymentAttemptCharge
+    from app.models.payment_status_event import PaymentStatusEvent
+
+    def reject():
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "WALK_REFUND_EVIDENCE_REQUIRED",
+                "message": (
+                    "No existe evidencia suficiente de "
+                    "un reembolso total conciliado"
+                ),
+            },
+        )
+
+    # Require the original payment and the conservative
+    # terminal transition already implemented in MP sync.
+
+    if (
+        payment is None
+        or payment.booking_id != booking.id
+        or payment.payer_id != booking.owner_id
+        or payment.financial_origin not in ("TEST", "REAL")
+        or payment.status != PaymentStatus.REFUNDED
+        or payment.mp_status_detail not in (
+            "refunded",
+            "by_admin",
+        )
+        or not isinstance(payment.mp_payment_id, str)
+        or not payment.mp_payment_id.isascii()
+        or not payment.mp_payment_id.isdecimal()
+        or len(payment.mp_payment_id) > 120
+        or not payment.mp_payment_id.strip("0")
+        or payment.amount is None
+        or not payment.amount.is_finite()
+        or payment.amount <= 0
+        or payment.amount != booking.price_total
+        or payment.approved_at is None
+        or payment.approved_at > now
+        or payment.released_at is not None
+        or payment.confirmed_by_owner_at is not None
+        or payment.dispute_opened_at is not None
+        or payment.dispute_resolved_at is not None
+    ):
+        reject()
+
+    # The caller holds the booking and payment row locks.
+    # Read the linked reconciliation records afresh.
+
+    attempts = (
+        db.query(PaymentAttempt)
+        .filter(
+            PaymentAttempt.payment_id == payment.id
+        )
+        .populate_existing()
+        .limit(2)
+        .all()
+    )
+
+    if len(attempts) != 1:
+        reject()
+
+    attempt = attempts[0]
+
+    if (
+        attempt.payment_id != payment.id
+        or attempt.mp_payment_id != payment.mp_payment_id
+        or attempt.status not in ("approved", "refunded")
+        or attempt.amount != payment.amount
+        or attempt.currency != "ARS"
+        or not attempt.mp_preference_id
+        or attempt.mp_preference_id
+            != payment.mp_preference_id
+    ):
+        reject()
+
+    charges = (
+        db.query(PaymentAttemptCharge)
+        .filter(
+            PaymentAttemptCharge.attempt_id == attempt.id
+        )
+        .populate_existing()
+        .limit(2)
+        .all()
+    )
+
+    if len(charges) != 1:
+        reject()
+
+    charge = charges[0]
+
+    if (
+        charge.attempt_id != attempt.id
+        or charge.mp_payment_id != payment.mp_payment_id
+        or charge.status != PaymentStatus.REFUNDED.value
+        or charge.amount != payment.amount
+        or charge.currency != "ARS"
+    ):
+        reject()
+
+    approval_events = (
+        db.query(PaymentStatusEvent)
+        .filter(
+            PaymentStatusEvent.payment_id == payment.id,
+            PaymentStatusEvent.event_source
+                == "mercadopago",
+            PaymentStatusEvent.event_key
+                == "mp-approved:" + payment.mp_payment_id,
+            PaymentStatusEvent.previous_status
+                == PaymentStatus.PENDING.value,
+            PaymentStatusEvent.new_status
+                == PaymentStatus.APPROVED.value,
+            PaymentStatusEvent.mp_payment_id
+                == payment.mp_payment_id,
+        )
+        .populate_existing()
+        .limit(2)
+        .all()
+    )
+
+    if len(approval_events) != 1:
+        reject()
+
+    refund_events = (
+        db.query(PaymentStatusEvent)
+        .filter(
+            PaymentStatusEvent.payment_id == payment.id,
+            PaymentStatusEvent.event_source
+                == "mercadopago",
+            PaymentStatusEvent.event_key
+                == "mp-terminal-refund:" + payment.mp_payment_id,
+            PaymentStatusEvent.previous_status
+                == PaymentStatus.APPROVED.value,
+            PaymentStatusEvent.new_status
+                == PaymentStatus.REFUNDED.value,
+            PaymentStatusEvent.mp_payment_id
+                == payment.mp_payment_id,
+        )
+        .populate_existing()
+        .limit(2)
+        .all()
+    )
+
+    if len(refund_events) != 1:
+        reject()
+
+    approval_event = approval_events[0]
+    refund_event = refund_events[0]
+
+    if (
+        approval_event.created_at is None
+        or refund_event.created_at is None
+        or refund_event.id <= approval_event.id
+        or refund_event.created_at
+            < approval_event.created_at
+        or refund_event.created_at > now
+    ):
+        reject()
+
+    # Reject inconsistent histories, including
+    # releases, chargebacks or unresolved disputes.
+
+    contradictory_event = (
+        db.query(PaymentStatusEvent.id)
+        .filter(
+            PaymentStatusEvent.payment_id == payment.id,
+            PaymentStatusEvent.new_status.in_(
+                (
+                    PaymentStatus.RELEASED.value,
+                    PaymentStatus.DISPUTED.value,
+                    PaymentStatus.CHARGED_BACK.value,
+                )
+            ),
+        )
+        .first()
+    )
+
+    if contradictory_event is not None:
+        reject()
+
+
+@router.post("/{booking_id}/walk-early-review")
+def resolve_walk_early_review(
+    booking_id: int,
+    payload: WalkEarlyReviewRequest,
+    current_user: User = Depends(
+        require_role(UserRole.ADMIN)
+    ),
+    db: Session = Depends(get_db),
+):
+    from fastapi.responses import JSONResponse
+    from app.models.payment import Payment, PaymentStatus
+
+    if current_user.role != UserRole.ADMIN:
+        raise HTTPException(
+            status_code=403,
+            detail="Acceso administrativo requerido",
+        )
+
+    if payload.resolution not in (
+        "RELEASE_AUTHORIZED",
+        "REFUND_CONFIRMED",
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Resolucion no habilitada",
+        )
+
+    note = payload.note.strip()
+
+    if len(note) < 10 or len(note) > 500:
+        raise HTTPException(
+            status_code=422,
+            detail="Se requiere una justificacion administrativa",
+        )
+
+    booking = (
+        db.query(Booking)
+        .filter(Booking.id == booking_id)
+        .populate_existing()
+        .with_for_update()
+        .one_or_none()
+    )
+
+    if (
+        booking is None
+        or booking.service_type != ServiceType.WALK
+        or booking.walk_early_finish_reason is None
+    ):
+        raise HTTPException(
+            status_code=404,
+            detail="Revision anticipada no encontrada",
+        )
+
+    if booking.walk_early_review_resolved_at is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="La revision ya fue resuelta",
+        )
+
+    now = datetime.now(timezone.utc)
+
+    if (
+        booking.status != BookingStatus.COMPLETED
+        or booking.provider_id is None
+        or booking.started_at is None
+        or booking.finished_at is None
+        or booking.finished_at < booking.started_at
+        or booking.finished_at > now
+        or booking.duration_minutes <= 0
+        or (
+            booking.finished_at - booking.started_at
+        ).total_seconds() >= booking.duration_minutes * 60
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Evidencia de finalizacion no valida",
+        )
+
+    payment = (
+        db.query(Payment)
+        .filter(Payment.booking_id == booking.id)
+        .populate_existing()
+        .with_for_update()
+        .one_or_none()
+    )
+
+    if payload.resolution == "REFUND_CONFIRMED":
+        _assert_walk_refund_evidence(
+            db,
+            booking,
+            payment,
+            now,
+        )
+
+    elif (
+        payment is None
+        or payment.payer_id != booking.owner_id
+        or payment.status not in (
+            PaymentStatus.APPROVED,
+            PaymentStatus.DISPUTED,
+        )
+        or payment.released_at is not None
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="El pago requiere una revision independiente",
+        )
+
+    # This decision resolves only the early completion review.
+    # It does not change payment origin, status, deadlines,
+    # disputes, charges, refunds or payment events.
+
+    booking.walk_early_review_resolved_at = now
+    booking.walk_early_review_resolved_by_id = current_user.id
+    booking.walk_early_review_resolution = payload.resolution
+    booking.walk_early_review_resolution_note = note
+
+    result = _walk_early_review_payload(booking)
+
+    db.commit()
 
     return JSONResponse(
         content=result,

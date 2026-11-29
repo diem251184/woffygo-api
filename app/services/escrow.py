@@ -82,8 +82,57 @@ def _record_internal_payment_transition(
 
 
 
+def _assert_walk_early_review_allows_release(booking):
+    from app.models.booking import ServiceType
+
+    if booking is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Reserva vinculada no disponible",
+        )
+
+    if booking.service_type != ServiceType.WALK:
+        return
+
+    if booking.walk_early_finish_reason is None:
+        return
+
+    if (
+        booking.walk_early_review_resolved_at is None
+        or booking.walk_early_review_resolved_by_id is None
+        or booking.walk_early_review_resolved_by_id <= 0
+        or booking.walk_early_review_resolution
+            != "RELEASE_AUTHORIZED"
+        or not (
+            booking.walk_early_review_resolution_note
+            or ""
+        ).strip()
+        or booking.finished_at is None
+        or booking.walk_early_review_resolved_at
+            < booking.finished_at
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "WALK_EARLY_REVIEW_REQUIRED",
+                "message": (
+                    "Liberacion bloqueada: finalizacion "
+                    "anticipada pendiente de autorizacion"
+                ),
+            },
+        )
+
+
 def _assert_no_financial_alerts(db: Session, payment: Payment) -> None:
     """Impide liberaciones contables con alertas financieras pendientes."""
+    booking = db.get(
+        Booking,
+        payment.booking_id,
+        populate_existing=True,
+    )
+
+    _assert_walk_early_review_allows_release(booking)
+
     unsafe = (
         db.query(PaymentAttempt.id)
         .outerjoin(
@@ -271,6 +320,10 @@ def release_expired_payments(db: Session) -> list[int]:
         )
 
         try:
+            _assert_walk_early_review_allows_release(
+                booking
+            )
+
             _assert_transport_delivery_evidence(
                 db,
                 booking,
