@@ -42,6 +42,7 @@ class WalkerProfileResponse(BaseModel):
     total_walks: int
     created_at: datetime
     updated_at: datetime
+    last_location_update: datetime | None = None
 
     class Config:
         from_attributes = True
