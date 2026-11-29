@@ -101,6 +101,88 @@ def _attach_extra_fields(db: Session, booking: Booking) -> None:
         booking._pickup_longitude = float(row.lon) if row.lon is not None else None
 
 
+@router.get("/walk-early-reviews/pending")
+def list_pending_walk_early_reviews(
+    limit: int = 30,
+    after_id: int = 0,
+    current_user: User = Depends(
+        require_role(UserRole.ADMIN)
+    ),
+    db: Session = Depends(get_db),
+):
+    from fastapi.responses import JSONResponse
+
+    if current_user.role != UserRole.ADMIN:
+        raise HTTPException(
+            status_code=403,
+            detail="Acceso administrativo requerido",
+        )
+
+    if (
+        limit < 1
+        or limit > 50
+        or after_id < 0
+        or after_id > 2147483647
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Parametros de paginacion invalidos",
+        )
+
+    # This queue is independent of payment disputes.
+    # No payment transition or administrative resolution
+    # is performed by this endpoint.
+
+    bookings = (
+        db.query(Booking)
+        .filter(
+            Booking.service_type == ServiceType.WALK,
+            Booking.status == BookingStatus.COMPLETED,
+            Booking.walk_early_finish_reason.isnot(None),
+            Booking.walk_early_review_resolved_at.is_(None),
+            Booking.id > after_id,
+        )
+        .order_by(Booking.id.asc())
+        .limit(limit + 1)
+        .all()
+    )
+
+    has_more = len(bookings) > limit
+    selected = bookings[:limit]
+
+    items = [
+        {
+            "booking_id": booking.id,
+            "owner_id": booking.owner_id,
+            "provider_id": booking.provider_id,
+            "duration_minutes": booking.duration_minutes,
+            "finished_at": (
+                booking.finished_at.isoformat()
+                if booking.finished_at is not None
+                else None
+            ),
+            "reason": booking.walk_early_finish_reason,
+            "receipt_confirmed": (
+                booking.walk_owner_received_at is not None
+            ),
+        }
+        for booking in selected
+    ]
+
+    return JSONResponse(
+        content={
+            "items": items,
+            "has_more": has_more,
+            "next_after_id": (
+                selected[-1].id
+                if has_more and selected
+                else None
+            ),
+        },
+        headers={"Cache-Control": "no-store, private"},
+    )
+
+
 @router.get("/unread-message-ids", response_model=dict[str, list[int]])
 def list_unread_message_ids(
     current_user: User = Depends(get_current_user),
@@ -2360,6 +2442,14 @@ class WalkEarlyReviewRequest(_WalkReviewBaseModel):
 def _walk_early_review_payload(booking):
     return {
         "booking_id": booking.id,
+        "receipt_confirmed": (
+            booking.walk_owner_received_at is not None
+        ),
+        "owner_received_at": (
+            booking.walk_owner_received_at.isoformat()
+            if booking.walk_owner_received_at is not None
+            else None
+        ),
         "owner_id": booking.owner_id,
         "provider_id": booking.provider_id,
         "duration_minutes": booking.duration_minutes,
