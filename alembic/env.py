@@ -32,6 +32,30 @@ def include_object(object, name, type_, reflected, compare_to):
     return True
 
 
+
+def _walk_review_history_include_object(existing=None):
+    """Protect the explicitly managed review history table."""
+
+    def include_object(obj, name, type_, reflected, compare_to):
+        if (
+            type_ == "table"
+            and name == "walk_early_review_events"
+            and getattr(obj, "schema", None) in (None, "public")
+            and reflected
+            and compare_to is None
+        ):
+            return False
+
+        if existing is not None:
+            return existing(
+                obj, name, type_, reflected, compare_to
+            )
+
+        return True
+
+    return include_object
+
+
 def run_migrations_offline() -> None:
     url = config.get_main_option("sqlalchemy.url")
     context.configure(
@@ -40,7 +64,7 @@ def run_migrations_offline() -> None:
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
         compare_type=True,
-        include_object=include_object,
+        include_object=_walk_review_history_include_object(include_object),
     )
     with context.begin_transaction():
         context.run_migrations()
@@ -57,7 +81,7 @@ def run_migrations_online() -> None:
             connection=connection,
             target_metadata=target_metadata,
             compare_type=True,
-            include_object=include_object,
+            include_object=_walk_review_history_include_object(include_object),
         )
         with context.begin_transaction():
             context.run_migrations()

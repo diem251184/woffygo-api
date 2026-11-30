@@ -101,6 +101,95 @@ def _attach_extra_fields(db: Session, booking: Booking) -> None:
         booking._pickup_longitude = float(row.lon) if row.lon is not None else None
 
 
+@router.get("/walk-early-reviews/resolved")
+def list_resolved_walk_early_reviews(
+    limit: int = 30,
+    after_id: int = 0,
+    current_user: User = Depends(
+        require_role(UserRole.ADMIN)
+    ),
+    db: Session = Depends(get_db),
+):
+    from fastapi.responses import JSONResponse
+
+    if current_user.role != UserRole.ADMIN:
+        raise HTTPException(
+            status_code=403,
+            detail="Acceso administrativo requerido",
+        )
+
+    if (
+        limit < 1
+        or limit > 50
+        or after_id < 0
+        or after_id > 2147483647
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Parametros de paginacion invalidos",
+        )
+
+    # This queue is independent of payment disputes.
+    # No payment transition or administrative resolution
+    # is performed by this endpoint.
+
+    bookings = (
+        db.query(Booking)
+        .filter(
+            Booking.service_type == ServiceType.WALK,
+            Booking.status == BookingStatus.COMPLETED,
+            Booking.walk_early_finish_reason.isnot(None),
+            Booking.walk_early_review_resolved_at.isnot(None),
+            Booking.id > after_id,
+        )
+        .order_by(Booking.id.asc())
+        .limit(limit + 1)
+        .all()
+    )
+
+    has_more = len(bookings) > limit
+    selected = bookings[:limit]
+
+    items = [
+        {
+            "booking_id": booking.id,
+            "resolution": booking.walk_early_review_resolution,
+            "resolved_by_id": booking.walk_early_review_resolved_by_id,
+            "resolved_at": (
+                booking.walk_early_review_resolved_at.astimezone(timezone.utc).isoformat()
+                if booking.walk_early_review_resolved_at is not None
+                else None
+            ),
+            "owner_id": booking.owner_id,
+            "provider_id": booking.provider_id,
+            "duration_minutes": booking.duration_minutes,
+            "finished_at": (
+                booking.finished_at.astimezone(timezone.utc).isoformat()
+                if booking.finished_at is not None
+                else None
+            ),
+            "reason": booking.walk_early_finish_reason,
+            "receipt_confirmed": (
+                booking.walk_owner_received_at is not None
+            ),
+        }
+        for booking in selected
+    ]
+
+    return JSONResponse(
+        content={
+            "items": items,
+            "has_more": has_more,
+            "next_after_id": (
+                selected[-1].id
+                if has_more and selected
+                else None
+            ),
+        },
+        headers={"Cache-Control": "no-store, private"},
+    )
+
+
 @router.get("/walk-early-reviews/pending")
 def list_pending_walk_early_reviews(
     limit: int = 30,
@@ -139,7 +228,13 @@ def list_pending_walk_early_reviews(
             Booking.service_type == ServiceType.WALK,
             Booking.status == BookingStatus.COMPLETED,
             Booking.walk_early_finish_reason.isnot(None),
-            Booking.walk_early_review_resolved_at.is_(None),
+            (
+                Booking.walk_early_review_resolved_at.is_(None)
+                | (
+                    Booking.walk_early_review_resolution
+                    == "RELEASE_DENIED"
+                )
+            ),
             Booking.id > after_id,
         )
         .order_by(Booking.id.asc())
@@ -153,11 +248,18 @@ def list_pending_walk_early_reviews(
     items = [
         {
             "booking_id": booking.id,
+            "resolution": booking.walk_early_review_resolution,
+            "resolved_by_id": booking.walk_early_review_resolved_by_id,
+            "resolved_at": (
+                booking.walk_early_review_resolved_at.astimezone(timezone.utc).isoformat()
+                if booking.walk_early_review_resolved_at is not None
+                else None
+            ),
             "owner_id": booking.owner_id,
             "provider_id": booking.provider_id,
             "duration_minutes": booking.duration_minutes,
             "finished_at": (
-                booking.finished_at.isoformat()
+                booking.finished_at.astimezone(timezone.utc).isoformat()
                 if booking.finished_at is not None
                 else None
             ),
@@ -2431,6 +2533,7 @@ from typing import Literal as _WalkReviewLiteral
 class WalkEarlyReviewRequest(_WalkReviewBaseModel):
     resolution: _WalkReviewLiteral[
         "RELEASE_AUTHORIZED",
+        "RELEASE_DENIED",
         "REFUND_CONFIRMED",
     ]
     note: str = _WalkReviewField(
@@ -2446,7 +2549,7 @@ def _walk_early_review_payload(booking):
             booking.walk_owner_received_at is not None
         ),
         "owner_received_at": (
-            booking.walk_owner_received_at.isoformat()
+            booking.walk_owner_received_at.astimezone(timezone.utc).isoformat()
             if booking.walk_owner_received_at is not None
             else None
         ),
@@ -2454,12 +2557,12 @@ def _walk_early_review_payload(booking):
         "provider_id": booking.provider_id,
         "duration_minutes": booking.duration_minutes,
         "started_at": (
-            booking.started_at.isoformat()
+            booking.started_at.astimezone(timezone.utc).isoformat()
             if booking.started_at is not None
             else None
         ),
         "finished_at": (
-            booking.finished_at.isoformat()
+            booking.finished_at.astimezone(timezone.utc).isoformat()
             if booking.finished_at is not None
             else None
         ),
@@ -2491,7 +2594,7 @@ def _walk_early_review_payload(booking):
             booking.walk_early_review_resolved_by_id
         ),
         "resolved_at": (
-            booking.walk_early_review_resolved_at.isoformat()
+            booking.walk_early_review_resolved_at.astimezone(timezone.utc).isoformat()
             if booking.walk_early_review_resolved_at is not None
             else None
         ),
@@ -2526,8 +2629,13 @@ def get_walk_early_review(
             detail="Revision anticipada no encontrada",
         )
 
+    result = _walk_early_review_payload(booking)
+    result["history"] = _walk_early_review_history(
+        db, booking.id
+    )
+
     return JSONResponse(
-        content=_walk_early_review_payload(booking),
+        content=result,
         headers={"Cache-Control": "no-store, private"},
     )
 
@@ -2741,6 +2849,7 @@ def resolve_walk_early_review(
 
     if payload.resolution not in (
         "RELEASE_AUTHORIZED",
+        "RELEASE_DENIED",
         "REFUND_CONFIRMED",
     ):
         raise HTTPException(
@@ -2774,7 +2883,17 @@ def resolve_walk_early_review(
             detail="Revision anticipada no encontrada",
         )
 
-    if booking.walk_early_review_resolved_at is not None:
+    previous_resolution = (
+        booking.walk_early_review_resolution
+    )
+
+    if (
+        booking.walk_early_review_resolved_at is not None
+        and not (
+            previous_resolution == "RELEASE_DENIED"
+            and payload.resolution == "REFUND_CONFIRMED"
+        )
+    ):
         raise HTTPException(
             status_code=409,
             detail="La revision ya fue resuelta",
@@ -2815,8 +2934,25 @@ def resolve_walk_early_review(
             now,
         )
 
+    elif payload.resolution == "RELEASE_DENIED":
+        if (
+            payment is None
+            or payment.payer_id != booking.owner_id
+            or payment.financial_origin not in ("TEST", "REAL")
+            or payment.status not in (
+                PaymentStatus.APPROVED,
+                PaymentStatus.DISPUTED,
+            )
+            or payment.released_at is not None
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="El pago requiere una revision independiente",
+            )
+
     elif (
         payment is None
+        or payment.financial_origin not in ("TEST", "REAL")
         or payment.payer_id != booking.owner_id
         or payment.status not in (
             PaymentStatus.APPROVED,
@@ -2838,11 +2974,125 @@ def resolve_walk_early_review(
     booking.walk_early_review_resolution = payload.resolution
     booking.walk_early_review_resolution_note = note
 
+    _append_walk_early_review_event(
+        db,
+        booking,
+        previous_resolution,
+        current_user,
+        now,
+    )
+
     result = _walk_early_review_payload(booking)
+    result["history"] = _walk_early_review_history(
+        db, booking.id
+    )
 
     db.commit()
 
     return JSONResponse(
         content=result,
         headers={"Cache-Control": "no-store, private"},
+    )
+
+
+
+def _walk_early_review_history(db, booking_id):
+    from sqlalchemy import text
+
+    rows = db.execute(
+        text(
+            """
+            SELECT
+                id,
+                previous_resolution,
+                resolution,
+                note,
+                admin_id,
+                decided_at,
+                historical_import
+            FROM walk_early_review_events
+            WHERE booking_id = :booking_id
+            ORDER BY id ASC
+            """
+        ),
+        {"booking_id": booking_id},
+    ).mappings().all()
+
+    return [
+        {
+            "id": row["id"],
+            "previous_resolution": row["previous_resolution"],
+            "resolution": row["resolution"],
+            "note": row["note"],
+            "admin_id": row["admin_id"],
+            "decided_at": row["decided_at"].astimezone(timezone.utc).isoformat(),
+            "historical_import": row["historical_import"],
+        }
+        for row in rows
+    ]
+
+
+def _append_walk_early_review_event(
+    db,
+    booking,
+    previous_resolution,
+    admin,
+    decided_at,
+):
+    from sqlalchemy import text
+    from app.models.admin_action import AdminAction
+
+    # Use the same database transaction as the
+    # booking resolution. No independent commit.
+
+    db.execute(
+        text(
+            """
+            INSERT INTO walk_early_review_events (
+                booking_id,
+                previous_resolution,
+                resolution,
+                note,
+                admin_id,
+                decided_at,
+                historical_import
+            )
+            VALUES (
+                :booking_id,
+                :previous_resolution,
+                :resolution,
+                :note,
+                :admin_id,
+                :decided_at,
+                FALSE
+            )
+            """
+        ),
+        {
+            "booking_id": booking.id,
+            "previous_resolution": previous_resolution,
+            "resolution": booking.walk_early_review_resolution,
+            "note": booking.walk_early_review_resolution_note,
+            "admin_id": admin.id,
+            "decided_at": decided_at,
+        },
+    )
+
+    # General administrative audit stores a short
+    # reference, never a truncated copy of the note.
+
+    db.add(
+        AdminAction(
+            admin_id=admin.id,
+            admin_email=admin.email,
+            action="walk_early_review",
+            target_type="booking",
+            target_id=booking.id,
+            description=(
+                "Decision: "
+                + booking.walk_early_review_resolution
+                + ". Consulte el historial estructurado de la reserva."
+            ),
+            created_at=decided_at,
+        )
     )
