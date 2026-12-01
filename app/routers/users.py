@@ -56,6 +56,7 @@ def update_me(
         db.rollback()
         raise
 
+@router.post("/me/avatar", response_model=UserResponse)
 @router.post("/me/photo", response_model=UserResponse)
 @router.post("/me/photo/", response_model=UserResponse)
 async def upload_my_photo(
@@ -66,13 +67,6 @@ async def upload_my_photo(
     from io import BytesIO
     import warnings
     from PIL import Image, UnidentifiedImageError
-
-    # Rechazar revisiones pendientes antes de leer el archivo.
-    if current_user.profile_review_status == "pending":
-        raise HTTPException(
-            status_code=409,
-            detail="Ya existe una revisión de perfil pendiente",
-        )
 
     max_file_bytes = 10 * 1024 * 1024
     allowed_formats = {
@@ -149,36 +143,69 @@ async def upload_my_photo(
     commit_attempted = False
 
     try:
-        from app.services.profile_review import request_profile_review
-
-        secure_url, uploaded_public_id = upload_pending_user_avatar(
-            file_bytes,
-            current_user.id,
+        from app.models.user_profile_review import UserProfileReview
+        from app.services.cloudinary_service import (
+            upload_public_user_avatar,
+            delete_failed_public_user_avatar,
         )
 
-        review = request_profile_review(
-            db,
-            user_id=current_user.id,
-            changes={"profile_photo_url": secure_url},
-            allow_internal_photo=True,
+        # Serialize with administrative profile decisions.
+        user = (
+            db.query(User)
+            .filter(User.id == current_user.id)
+            .with_for_update()
+            .populate_existing()
+            .one_or_none()
         )
 
-        if review is None:
+        if user is None or not user.is_active:
             raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="La fotografía no generó cambios verificables",
+                status_code=403,
+                detail="Usuario no autorizado",
             )
+
+        # Preserve historical photo reviews without silently
+        # approving, rejecting or overwriting their proposals.
+        legacy_reviews = (
+            db.query(UserProfileReview)
+            .filter(
+                UserProfileReview.user_id == user.id,
+                UserProfileReview.status == "pending",
+            )
+            .all()
+        )
+
+        for legacy in legacy_reviews:
+            proposed = legacy.proposed_values
+
+            if (
+                not isinstance(proposed, dict)
+                or "profile_photo_url" in proposed
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Existe una revisión anterior de fotografía que debe resolverse",
+                )
+
+        secure_url, uploaded_public_id = upload_public_user_avatar(
+            file_bytes,
+            user.id,
+        )
+
+        # Modify only the public avatar. Never modify KYC,
+        # administrative review status or service availability.
+        user.profile_photo_url = secure_url
 
         commit_attempted = True
         db.commit()
-        db.refresh(current_user)
-        return current_user
+        db.refresh(user)
+        return user
 
     except HTTPException:
         db.rollback()
         if uploaded_public_id is not None and not commit_attempted:
             try:
-                if not delete_pending_user_avatar(uploaded_public_id, current_user.id):
+                if not delete_failed_public_user_avatar(uploaded_public_id, current_user.id):
                     print("ADVERTENCIA: limpieza pendiente no confirmada")
             except Exception:
                 print("ADVERTENCIA: fallo en limpieza pendiente")
@@ -187,7 +214,7 @@ async def upload_my_photo(
         db.rollback()
         if uploaded_public_id is not None and not commit_attempted:
             try:
-                if not delete_pending_user_avatar(uploaded_public_id, current_user.id):
+                if not delete_failed_public_user_avatar(uploaded_public_id, current_user.id):
                     print("ADVERTENCIA: limpieza pendiente no confirmada")
             except Exception:
                 print("ADVERTENCIA: fallo en limpieza pendiente")

@@ -185,3 +185,55 @@ def pending_avatar_id_from_url(secure_url: str, user_id: int) -> str | None:
 
     match = re.fullmatch(pattern, parsed.path)
     return match.group(1) if match else None
+
+
+def upload_public_user_avatar(file_bytes: bytes, user_id: int) -> tuple[str, str]:
+    """Create a public avatar without changing identity verification."""
+    from uuid import uuid4
+
+    if user_id <= 0 or not file_bytes:
+        raise ValueError("Invalid public avatar request")
+
+    public_id = f"woffygo/users/{user_id}/avatar/{uuid4().hex}"
+
+    result = cloudinary.uploader.upload(
+        file_bytes,
+        public_id=public_id,
+        overwrite=False,
+        resource_type="image",
+        transformation=[
+            {"width": 500, "height": 500, "crop": "fill", "gravity": "face"},
+            {"quality": "auto", "fetch_format": "auto"},
+        ],
+    )
+
+    secure_url = result.get("secure_url")
+    returned_id = result.get("public_id")
+
+    if (not isinstance(secure_url, str)
+            or not secure_url.startswith("https://")
+            or returned_id != public_id):
+        raise RuntimeError("Unexpected public avatar upload response")
+
+    return secure_url, public_id
+
+
+def delete_failed_public_user_avatar(public_id: str, user_id: int) -> bool:
+    """Remove only a failed public avatar belonging to this user."""
+    import re
+
+    if not isinstance(public_id, str) or user_id <= 0:
+        raise ValueError("Invalid public avatar identifier")
+
+    pattern = rf"woffygo/users/{user_id}/avatar/[0-9a-f]{{32}}"
+
+    if re.fullmatch(pattern, public_id) is None:
+        raise ValueError("Refusing deletion outside public avatar folder")
+
+    response = cloudinary.uploader.destroy(
+        public_id,
+        resource_type="image",
+        invalidate=True,
+    )
+
+    return response.get("result") in ("ok", "not found")
