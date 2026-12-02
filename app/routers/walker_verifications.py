@@ -108,7 +108,7 @@ async def upload_identity(
                     print("ADVERTENCIA KYC: limpieza no confirmada")
             except Exception:
                 print("ADVERTENCIA KYC: fallo de limpieza compensatoria")
-        raise HTTPException(status_code=500, detail=f"Error subiendo identidad: {e}")
+        raise HTTPException(status_code=500, detail="No se pudo procesar la identidad.") from None
 
     db.refresh(v)
     return _fill_user_data(WalkerVerificationOut.model_validate(v), current_user)
@@ -150,7 +150,7 @@ async def upload_license(
                     print("ADVERTENCIA KYC: limpieza no confirmada")
             except Exception:
                 print("ADVERTENCIA KYC: fallo de limpieza compensatoria")
-        raise HTTPException(status_code=500, detail=f"Error subiendo licencia: {e}")
+        raise HTTPException(status_code=500, detail="No se pudo procesar la licencia.") from None
 
     db.refresh(v)
     return _fill_user_data(WalkerVerificationOut.model_validate(v), current_user)
@@ -198,7 +198,7 @@ async def upload_vehicle(
                     print("ADVERTENCIA KYC: limpieza no confirmada")
             except Exception:
                 print("ADVERTENCIA KYC: fallo de limpieza compensatoria")
-        raise HTTPException(status_code=500, detail=f"Error subiendo vehiculo: {e}")
+        raise HTTPException(status_code=500, detail="No se pudo procesar la documentacion del vehiculo.") from None
 
     db.refresh(v)
     return _fill_user_data(WalkerVerificationOut.model_validate(v), current_user)

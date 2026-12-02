@@ -1,8 +1,33 @@
 from datetime import datetime, date
 from pydantic import BaseModel, ConfigDict, Field
 
+from pydantic import AliasChoices, field_validator
+
+
 class WalkerVerificationOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
+
+    @field_validator(
+        "has_dni_front",
+        "has_dni_back",
+        "has_selfie",
+        "has_license_front",
+        "has_license_back",
+        "has_vehicle_photo",
+        "has_vehicle_cedula",
+        "has_vehicle_insurance",
+        "has_vehicle_inspection",
+        mode="before",
+    )
+    @classmethod
+    def document_presence(cls, value):
+        if type(value) is bool:
+            return value
+        if value is None:
+            return False
+        if isinstance(value, str):
+            return bool(value.strip())
+        raise ValueError("Invalid document presence")
 
     id: int
     user_id: int
@@ -10,9 +35,9 @@ class WalkerVerificationOut(BaseModel):
     # Identidad
     identity_status: str
     identity_rejection_reason: str | None = None
-    dni_front_url: str | None = None
-    dni_back_url: str | None = None
-    selfie_url: str | None = None
+    has_dni_front: bool = Field(default=False, validation_alias=AliasChoices("has_dni_front", "dni_front_url"))
+    has_dni_back: bool = Field(default=False, validation_alias=AliasChoices("has_dni_back", "dni_back_url"))
+    has_selfie: bool = Field(default=False, validation_alias=AliasChoices("has_selfie", "selfie_url"))
 
     # Licencia
     license_status: str
@@ -21,8 +46,8 @@ class WalkerVerificationOut(BaseModel):
     license_class: str | None = None
     license_jurisdiction: str | None = None
     license_expiration: date | None = None
-    license_front_url: str | None = None
-    license_back_url: str | None = None
+    has_license_front: bool = Field(default=False, validation_alias=AliasChoices("has_license_front", "license_front_url"))
+    has_license_back: bool = Field(default=False, validation_alias=AliasChoices("has_license_back", "license_back_url"))
 
     # Vehiculo
     vehicle_status: str
@@ -31,10 +56,10 @@ class WalkerVerificationOut(BaseModel):
     vehicle_brand: str | None = None
     vehicle_model: str | None = None
     vehicle_year: int | None = None
-    vehicle_photo_url: str | None = None
-    vehicle_cedula_url: str | None = None
-    vehicle_insurance_url: str | None = None
-    vehicle_inspection_url: str | None = None
+    has_vehicle_photo: bool = Field(default=False, validation_alias=AliasChoices("has_vehicle_photo", "vehicle_photo_url"))
+    has_vehicle_cedula: bool = Field(default=False, validation_alias=AliasChoices("has_vehicle_cedula", "vehicle_cedula_url"))
+    has_vehicle_insurance: bool = Field(default=False, validation_alias=AliasChoices("has_vehicle_insurance", "vehicle_insurance_url"))
+    has_vehicle_inspection: bool = Field(default=False, validation_alias=AliasChoices("has_vehicle_inspection", "vehicle_inspection_url"))
 
     # Global y Auditoria
     status: str
@@ -104,3 +129,13 @@ class WalkerVerificationAdminOut(BaseModel):
     user_emergency_contact: str | None = None
     user_is_active: bool
     user_service_type: str | None = None
+
+    has_dni_front: bool = False
+    has_dni_back: bool = False
+    has_selfie: bool = False
+    has_license_front: bool = False
+    has_license_back: bool = False
+    has_vehicle_photo: bool = False
+    has_vehicle_cedula: bool = False
+    has_vehicle_insurance: bool = False
+    has_vehicle_inspection: bool = False
