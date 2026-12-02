@@ -142,6 +142,41 @@ def _document_count(db, pet_id):
     ).scalar_one()
 
 
+from sqlalchemy import and_
+from app.models.pet_health_grace import PetHealthGraceException
+
+
+def _grace_window_open(
+    restricted_at, original_due_at, granted_at, due_at, now
+):
+    return and_(
+        granted_at.is_(None),
+        restricted_at == due_at,
+        original_due_at > now,
+    )
+
+
+def _pending_grace_window(pet_id, owner_id, due_at, now):
+    grace = PetHealthGraceException
+
+    return (
+        select(grace.pet_id)
+        .where(
+            grace.pet_id == pet_id,
+            grace.owner_id == owner_id,
+            _grace_window_open(
+                grace.restricted_at,
+                grace.original_due_at,
+                grace.granted_at,
+                due_at,
+                now,
+            ),
+        )
+        .correlate(Pet)
+        .exists()
+    )
+
+
 def _claim_one(db, owner_ids):
     now = db.execute(
         select(func.clock_timestamp())
@@ -200,6 +235,12 @@ def _claim_one(db, owner_ids):
             User.is_active.is_(True),
             milestone.is_not(None),
             ~has_documents,
+            ~_pending_grace_window(
+                Pet.id,
+                Pet.owner_id,
+                Pet.health_documents_due_at,
+                now,
+            ),
             has_device,
             ~already_claimed,
         )
@@ -228,7 +269,16 @@ def _claim_one(db, owner_ids):
         _document_count(db, pet.id),
     )
 
-    if current is None:
+    deferred = db.execute(
+        select(_pending_grace_window(
+            pet.id,
+            pet.owner_id,
+            pet.health_documents_due_at,
+            now,
+        ))
+    ).scalar_one()
+
+    if current is None or deferred:
         db.rollback()
         return None
 
@@ -330,6 +380,14 @@ def _dispatch_claim(db, key, owner_ids):
         pet.owner_id == event.owner_id
         and pet.owner_id in owner_ids
         and owner_active is not None
+        and not db.execute(
+            select(_pending_grace_window(
+                pet.id,
+                pet.owner_id,
+                pet.health_documents_due_at,
+                now,
+            ))
+        ).scalar_one()
         and reminder_stage(
             pet.health_documents_due_at,
             now,
