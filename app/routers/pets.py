@@ -670,3 +670,209 @@ def list_pet_health_grace_cases(
         ),
         "server_time": now,
     }
+
+
+# CL145 - Consulta administrativa de documentación sanitaria.
+from fastapi import Response
+from app.models.admin_action import AdminAction
+
+
+@router.get("/admin-health/pets")
+def admin_list_pet_health(
+    response: Response,
+    after_pet_id: int = Query(default=0, ge=0, le=2147483647),
+    current_user: User = Depends(require_role(UserRole.ADMIN)),
+    db: Session = Depends(get_db),
+):
+    from sqlalchemy import select, func
+
+    response.headers["Cache-Control"] = "no-store"
+
+    now = db.execute(
+        select(func.clock_timestamp())
+    ).scalar_one()
+
+    document_count = (
+        select(func.count(PetHealthDocument.id))
+        .where(PetHealthDocument.pet_id == Pet.id)
+        .correlate(Pet)
+        .scalar_subquery()
+    )
+
+    rows = db.execute(
+        select(
+            Pet.id,
+            Pet.name,
+            Pet.species,
+            Pet.owner_id,
+            User.full_name,
+            Pet.health_documents_due_at,
+            document_count,
+        )
+        .join(User, User.id == Pet.owner_id)
+        .where(Pet.id > after_pet_id)
+        .order_by(Pet.id.asc())
+        .limit(51)
+    ).all()
+
+    items = []
+
+    for row in rows[:50]:
+        health = PetHealthStatus.model_validate(
+            evaluate_health_documents(row[5], row[6], now)
+        )
+
+        items.append({
+            "pet_id": row[0],
+            "pet_name": row[1],
+            "species": row[2],
+            "owner_id": row[3],
+            "owner_name": row[4],
+            "health": health.model_dump(mode="json"),
+        })
+
+    return {
+        "items": items,
+        "next_after": items[-1]["pet_id"] if len(rows) > 50 else None,
+    }
+
+
+@router.get("/admin-health/{pet_id}/documents")
+def admin_list_pet_health_documents(
+    pet_id: int,
+    response: Response,
+    after_document_id: int = Query(default=0, ge=0, le=2147483647),
+    current_user: User = Depends(require_role(UserRole.ADMIN)),
+    db: Session = Depends(get_db),
+):
+    from sqlalchemy import select
+
+    response.headers["Cache-Control"] = "no-store"
+
+    if pet_id <= 0 or db.get(Pet, pet_id) is None:
+        raise HTTPException(status_code=404, detail="Mascota no encontrada")
+
+    rows = db.execute(
+        select(PetHealthDocument)
+        .where(
+            PetHealthDocument.pet_id == pet_id,
+            PetHealthDocument.id > after_document_id,
+        )
+        .order_by(PetHealthDocument.id.asc())
+        .limit(51)
+    ).scalars().all()
+
+    items = [
+        {
+            "id": row.id,
+            "pet_id": row.pet_id,
+            "content_type": row.content_type,
+            "created_at": row.created_at,
+        }
+        for row in rows[:50]
+    ]
+
+    return {
+        "items": items,
+        "next_after": items[-1]["id"] if len(rows) > 50 else None,
+    }
+
+
+@router.post("/admin-health/{pet_id}/documents/{document_id}/temporary-url")
+def admin_pet_health_document_access(
+    pet_id: int,
+    document_id: int,
+    response: Response,
+    current_user: User = Depends(require_role(UserRole.ADMIN)),
+    db: Session = Depends(get_db),
+):
+    from sqlalchemy import select
+    from urllib.parse import urlsplit
+    from cloudinary.utils import private_download_url
+    from time import time
+    import re
+
+    response.headers["Cache-Control"] = "no-store"
+
+    if pet_id <= 0 or document_id <= 0:
+        raise HTTPException(status_code=404, detail="Documento no encontrado")
+
+    row = db.execute(
+        select(PetHealthDocument, Pet.owner_id)
+        .join(Pet, Pet.id == PetHealthDocument.pet_id)
+        .where(
+            Pet.id == pet_id,
+            PetHealthDocument.id == document_id,
+        )
+    ).one_or_none()
+
+    if row is None:
+        raise HTTPException(status_code=404, detail="Documento no encontrado")
+
+    document, owner_id = row
+
+    folder = f"woffygo/pet-health/{owner_id}/{pet_id}"
+    pattern = re.escape(folder) + r"/health_[0-9a-f]{32}"
+
+    if re.fullmatch(pattern, document.public_id, flags=re.ASCII) is None:
+        raise HTTPException(status_code=404, detail="Documento no disponible")
+
+    extension = {
+        "image/jpeg": "jpg",
+        "image/png": "png",
+        "image/webp": "webp",
+    }.get(document.content_type)
+
+    if extension is None:
+        raise HTTPException(status_code=404, detail="Documento no disponible")
+
+    try:
+        url = private_download_url(
+            document.public_id,
+            extension,
+            resource_type="image",
+            type="authenticated",
+            expires_at=int(time()) + 60,
+        )
+
+        parsed = urlsplit(url)
+
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname != "api.cloudinary.com"
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.port not in (None, 443)
+        ):
+            raise ValueError("URL no autorizada")
+
+    except Exception:
+        raise HTTPException(
+            status_code=502,
+            detail="No se pudo preparar el acceso privado.",
+        )
+
+    try:
+        db.add(AdminAction(
+            admin_id=current_user.id,
+            admin_email=current_user.email,
+            action="pet_health_document_access",
+            target_type="pet_health_document",
+            target_id=document_id,
+            description=(
+                f"Emision de acceso temporal a documento sanitario "
+                f"#{document_id}, mascota #{pet_id}, "
+                f"propietario #{owner_id}."
+            ),
+        ))
+
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=503,
+            detail="No se pudo registrar la auditoria del acceso.",
+        )
+
+    return {"url": url, "expires_in": 60}
