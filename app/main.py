@@ -43,6 +43,8 @@ app.add_middleware(
 app.include_router(auth.router)
 app.include_router(users.router)
 app.include_router(pets.router)
+from app.routers import pet_health_reminders
+app.include_router(pet_health_reminders.router)
 app.include_router(walkers.router)
 app.include_router(bookings.router)
 app.include_router(messages.router)

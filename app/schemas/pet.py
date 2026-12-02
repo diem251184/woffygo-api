@@ -87,3 +87,12 @@ class PetResponse(BaseModel):
     aggressive_with_dogs: bool
     aggressive_with_people: bool
     created_at: datetime
+
+
+
+class PetHealthStatus(BaseModel):
+    status: Literal["PRESENTED", "PENDING", "EXPIRED"]
+    due_at: datetime
+    server_time: datetime
+    remaining_seconds: int = Field(ge=0)
+    document_count: int = Field(ge=0)

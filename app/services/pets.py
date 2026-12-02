@@ -32,6 +32,13 @@ def create_pet(db: Session, owner: User, payload: PetCreate) -> Pet:
             detail="Describí las necesidades especiales y los cuidados requeridos antes de guardar la mascota.",
         )
 
+    from app.services.pet_health_grace import (
+        lock_grace_owner,
+        register_restricted_pet,
+    )
+
+    lock_grace_owner(db, owner.id)
+
     pet = Pet(
         owner_id=owner.id,
         name=payload.name,
@@ -48,6 +55,7 @@ def create_pet(db: Session, owner: User, payload: PetCreate) -> Pet:
         aggressive_with_people=payload.aggressive_with_people,
     )
     db.add(pet)
+    register_restricted_pet(db, pet)
     db.commit()
     db.refresh(pet)
     return pet
@@ -205,7 +213,26 @@ def update_pet(db: Session, pet_id: int, user: User, payload: PetUpdate) -> Pet:
 
 
 def delete_pet(db: Session, pet_id: int, user: User) -> None:
-    pet = _get_pet_or_404(db, pet_id)
+    from app.services.pet_health_grace import (
+        lock_grace_owner,
+        remember_health_deletion,
+    )
+
+    lock_grace_owner(db, user.id)
+
+    pet = (
+        db.query(Pet)
+        .filter(Pet.id == pet_id)
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
+
+    if pet is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Mascota no encontrada",
+        )
     _ensure_owner(pet, user)
 
     # No permitir borrar si tiene paseos asociados (RESTRICT en FK)
@@ -235,5 +262,6 @@ def delete_pet(db: Session, pet_id: int, user: User) -> None:
             ),
         )
 
+    remember_health_deletion(db, pet.owner_id)
     db.delete(pet)
     db.commit()

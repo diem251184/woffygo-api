@@ -50,3 +50,10 @@ __all__ = [
 ]
 
 from app.models.transport_delivery_credential import TransportDeliveryCredential
+
+from app.models.pet_health_reminder import PetHealthReminder
+
+from app.models.pet_health_grace import (
+    PetHealthGraceHistory,
+    PetHealthGraceException,
+)

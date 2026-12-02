@@ -1,5 +1,5 @@
 from datetime import datetime
-from sqlalchemy import String, DateTime, ForeignKey, func, Float, Boolean
+from sqlalchemy import String, DateTime, ForeignKey, func, Float, Boolean, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -36,6 +36,13 @@ class Pet(Base):
     )
     aggressive_with_people: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
+    )
+
+    # Fixed deadline for mandatory health documentation.
+    health_documents_due_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=text("statement_timestamp() + interval '240 hours'"),
+        nullable=False,
     )
 
     created_at: Mapped[datetime] = mapped_column(

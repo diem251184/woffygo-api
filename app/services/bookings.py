@@ -269,6 +269,17 @@ def create_booking(db: Session, owner: User, payload: BookingCreate) -> Booking:
             detail="Las observaciones superan el limite de 500 caracteres.",
         )
 
+    from app.services.pet_health_policy import (
+        ensure_pet_health_for_service,
+    )
+
+    ensure_pet_health_for_service(
+        db,
+        [pet.id for pet in pets],
+        owner.id,
+        scheduled_pickup,
+    )
+
     now = _now()
     booking = Booking(
         owner_id=owner.id,
@@ -892,6 +903,12 @@ def accept_booking(db: Session, provider: User, booking_id: int) -> Booking:
                 ),
             )
 
+    from app.services.pet_health_policy import (
+        ensure_booking_pet_health,
+    )
+
+    ensure_booking_pet_health(db, booking)
+
     booking.provider_id = provider.id
     booking.status = BookingStatus.ACCEPTED
     booking.accepted_at = _now()
@@ -1099,6 +1116,16 @@ def start_booking(db: Session, provider: User, booking_id: int) -> Booking:
 
         # Persist the time used by the schedule check.
         # All existing start prerequisites remain intact.
+
+    from app.services.pet_health_policy import (
+        ensure_booking_pet_health,
+    )
+
+    ensure_booking_pet_health(
+        db,
+        booking,
+        check_schedule=False,
+    )
 
     booking.status = BookingStatus.IN_PROGRESS
     booking.started_at = started_now

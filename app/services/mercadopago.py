@@ -524,6 +524,12 @@ def create_checkout(
             detail="La reserva aún no tiene proveedor asignado o precio cotizado",
         )
 
+    from app.services.pet_health_policy import (
+        ensure_booking_pet_health,
+    )
+
+    ensure_booking_pet_health(db, booking)
+
     existing = (
         db.query(Payment)
         .filter(Payment.booking_id == booking.id)

@@ -234,10 +234,9 @@ async def upload_pet_health_document_endpoint(
     current_user: User = Depends(require_role(UserRole.OWNER)),
     db: Session = Depends(get_db),
 ):
-    pet = db.query(Pet).filter(
-        Pet.id == pet_id,
-        Pet.owner_id == current_user.id,
-    ).first()
+    from app.services.pet_health_policy import lock_owned_pet
+
+    pet = lock_owned_pet(db, pet_id, current_user.id)
 
     if pet is None:
         raise HTTPException(status_code=404, detail="Mascota no encontrada")
@@ -468,6 +467,13 @@ def delete_pet_health_document_endpoint(
     if pet_id <= 0 or document_id <= 0:
         raise HTTPException(status_code=404, detail="Documento no encontrado")
 
+    from app.services.pet_health_policy import (
+        lock_owned_pet,
+        ensure_health_document_can_be_deleted,
+    )
+
+    lock_owned_pet(db, pet_id, current_user.id)
+
     record = (
         db.query(PetHealthDocument)
         .join(Pet, Pet.id == PetHealthDocument.pet_id)
@@ -482,6 +488,10 @@ def delete_pet_health_document_endpoint(
 
     if record is None:
         raise HTTPException(status_code=404, detail="Documento no encontrado")
+
+    ensure_health_document_can_be_deleted(
+        db, pet_id
+    )
 
     try:
         removed = remove_pet_health_document(
@@ -519,3 +529,144 @@ def delete_pet_health_document_endpoint(
         )
 
     return None
+
+
+from app.schemas.pet import PetHealthStatus
+from app.services.pet_health_policy import evaluate_health_documents
+
+
+@router.get("/{pet_id}/health-status", response_model=PetHealthStatus)
+def get_pet_health_status(
+    pet_id: int,
+    current_user: User = Depends(require_role(UserRole.OWNER)),
+    db: Session = Depends(get_db),
+):
+    from sqlalchemy import select, func
+
+    count_documents = (
+        select(func.count(PetHealthDocument.id))
+        .where(PetHealthDocument.pet_id == Pet.id)
+        .correlate(Pet)
+        .scalar_subquery()
+    )
+
+    row = db.execute(
+        select(
+            Pet.health_documents_due_at,
+            count_documents,
+            func.clock_timestamp(),
+        ).where(
+            Pet.id == pet_id,
+            Pet.owner_id == current_user.id,
+        )
+    ).one_or_none()
+
+    if row is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Mascota no encontrada",
+        )
+
+    due_at, document_count, now = row
+
+    return evaluate_health_documents(
+        due_at, document_count, now
+    )
+
+
+
+from pydantic import BaseModel, Field
+from app.services.pet_health_grace import (
+    grant_health_grace_exception,
+)
+
+
+class PetHealthGraceGrant(BaseModel):
+    reason: str = Field(min_length=10, max_length=500)
+
+
+@router.post("/{pet_id}/health-grace/exception")
+def grant_pet_health_grace(
+    pet_id: int,
+    payload: PetHealthGraceGrant,
+    current_user: User = Depends(require_role(UserRole.ADMIN)),
+    db: Session = Depends(get_db),
+):
+    return grant_health_grace_exception(
+        db, pet_id, current_user, payload.reason
+    )
+
+
+from fastapi import Query
+from app.models.pet_health_grace import PetHealthGraceException
+
+
+@router.get("/health-grace/cases")
+def list_pet_health_grace_cases(
+    after_pet_id: int = Query(default=0, ge=0, le=2147483647),
+    current_user: User = Depends(require_role(UserRole.ADMIN)),
+    db: Session = Depends(get_db),
+):
+    from sqlalchemy import select, func
+
+    now = db.execute(
+        select(func.clock_timestamp())
+    ).scalar_one()
+
+    has_documents = (
+        select(PetHealthDocument.id)
+        .where(PetHealthDocument.pet_id == Pet.id)
+        .correlate(Pet)
+        .exists()
+    )
+
+    rows = db.execute(
+        select(
+            Pet.id,
+            Pet.owner_id,
+            Pet.name,
+            Pet.species,
+            PetHealthGraceException.restricted_at,
+            PetHealthGraceException.original_due_at,
+        )
+        .join(
+            PetHealthGraceException,
+            PetHealthGraceException.pet_id == Pet.id,
+        )
+        .join(User, User.id == Pet.owner_id)
+        .where(
+            Pet.id > after_pet_id,
+            User.role == UserRole.OWNER,
+            User.is_active.is_(True),
+            PetHealthGraceException.owner_id == Pet.owner_id,
+            PetHealthGraceException.granted_at.is_(None),
+            PetHealthGraceException.original_due_at > now,
+            Pet.health_documents_due_at
+                == PetHealthGraceException.restricted_at,
+            ~has_documents,
+        )
+        .order_by(Pet.id.asc())
+        .limit(51)
+    ).all()
+
+    items = [
+        {
+            "pet_id": row[0],
+            "owner_id": row[1],
+            "pet_name": row[2],
+            "species": row[3],
+            "restricted_at": row[4],
+            "original_due_at": row[5],
+        }
+        for row in rows[:50]
+    ]
+
+    return {
+        "items": items,
+        "next_after": (
+            items[-1]["pet_id"]
+            if len(rows) > 50
+            else None
+        ),
+        "server_time": now,
+    }
