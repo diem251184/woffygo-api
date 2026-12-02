@@ -96,6 +96,27 @@ def update_my_profile(
     current_user: User = Depends(require_role(UserRole.WALKER)),
     db: Session = Depends(get_db),
 ) -> WalkerProfile:
+    # Serialize preference updates with booking acceptance.
+    locked_user = (
+        db.query(User)
+        .filter(User.id == current_user.id)
+        .with_for_update()
+        .populate_existing()
+        .one_or_none()
+    )
+
+    if (
+        locked_user is None
+        or not locked_user.is_active
+        or locked_user.role != UserRole.WALKER
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Prestador no habilitado.",
+        )
+
+    current_user = locked_user
+
     for field in ("accepts_ppp", "accepts_cats", "accepts_special_needs"):
         if field in payload.model_fields_set and getattr(payload, field) is None:
             raise HTTPException(
@@ -119,7 +140,16 @@ def update_my_profile(
             detail="Solo los prestadores de Woofy Traslados pueden aceptar gatos.",
         )
 
-    profile = _get_or_404_profile(db, current_user)
+    profile = (
+        db.query(WalkerProfile)
+        .filter(WalkerProfile.user_id == current_user.id)
+        .with_for_update()
+        .populate_existing()
+        .one_or_none()
+    )
+
+    if profile is None:
+        return _get_or_404_profile(db, current_user)
     if payload.bio is not None:
         profile.bio = payload.bio
     if payload.search_radius_km is not None:

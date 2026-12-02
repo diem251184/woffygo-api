@@ -776,6 +776,42 @@ def accept_booking(db: Session, provider: User, booking_id: int) -> Booking:
             detail="La reserva no contiene mascotas.",
         )
 
+    # Serialize compatibility checks with sensitive pet updates.
+    # Keep the same ascending pet lock order as booking creation
+    # and the existing health policy.
+    compatibility_pet_ids = [
+        association.pet_id
+        for association in booking.booking_pets
+    ]
+
+    if (
+        not compatibility_pet_ids
+        or len(compatibility_pet_ids)
+        != len(set(compatibility_pet_ids))
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No se pudieron acreditar las mascotas del servicio.",
+        )
+
+    locked_compatibility_pets = (
+        db.query(Pet)
+        .filter(
+            Pet.id.in_(compatibility_pet_ids),
+            Pet.owner_id == booking.owner_id,
+        )
+        .order_by(Pet.id.asc())
+        .with_for_update()
+        .populate_existing()
+        .all()
+    )
+
+    if len(locked_compatibility_pets) != len(compatibility_pet_ids):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No se pudieron acreditar las mascotas del servicio.",
+        )
+
     for association in booking.booking_pets:
         pet = association.pet
         if pet is None or pet.species not in ("dog", "cat"):
