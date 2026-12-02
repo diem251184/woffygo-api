@@ -674,6 +674,7 @@ def accept_booking(db: Session, provider: User, booking_id: int) -> Booking:
         db.query(Booking)
         .filter(Booking.id == booking_id)
         .with_for_update()
+        .populate_existing()
         .first()
     )
     if booking is None:
@@ -691,8 +692,36 @@ def accept_booking(db: Session, provider: User, booking_id: int) -> Booking:
 
     validate_status_transition(booking.status, BookingStatus.ACCEPTED)
 
+    # Serializar aceptaciones del mismo prestador en la transaccion.
+    # Bloquear solo la reserva no impide aceptar dos reservas distintas.
+    locked_provider = (
+        db.query(User)
+        .filter(User.id == provider.id)
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
+    if (
+        locked_provider is None
+        or not locked_provider.is_active
+        or locked_provider.role != UserRole.WALKER
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="El prestador no esta disponible.",
+        )
+
+    provider = locked_provider
+    ensure_profile_services_enabled(provider)
+
     # 3. Validar estado y verificacion del paseador
-    profile = db.query(WalkerProfile).filter(WalkerProfile.user_id == provider.id).first()
+    profile = (
+        db.query(WalkerProfile)
+        .filter(WalkerProfile.user_id == provider.id)
+        .with_for_update()
+        .populate_existing()
+        .one_or_none()
+    )
     if profile is None or not profile.is_online:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -703,27 +732,13 @@ def accept_booking(db: Session, provider: User, booking_id: int) -> Booking:
         db.query(WalkerVerification)
         .filter(WalkerVerification.user_id == provider.id)
         .order_by(WalkerVerification.id.desc())
+        .populate_existing()
         .first()
     )
     if not is_kyc_operationally_approved(verification, provider.service_type):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Tu cuenta debe estar verificada por un administrador para aceptar solicitudes",
-        )
-
-    # Serializar aceptaciones del mismo prestador en la transaccion.
-    # Bloquear solo la reserva no impide aceptar dos reservas distintas.
-    locked_provider = (
-        db.query(User)
-        .filter(User.id == provider.id)
-        .with_for_update()
-        .populate_existing()
-        .first()
-    )
-    if locked_provider is None:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="El prestador no esta disponible.",
         )
 
     # Preserve the original single-service policy
@@ -754,14 +769,6 @@ def accept_booking(db: Session, provider: User, booking_id: int) -> Booking:
             status_code=status.HTTP_403_FORBIDDEN,
             detail="El prestador no esta habilitado para este tipo de servicio.",
         )
-
-    if locked_provider.role != UserRole.WALKER:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Solo un prestador puede aceptar solicitudes.",
-        )
-
-    provider = locked_provider
 
     if not booking.booking_pets:
         raise HTTPException(

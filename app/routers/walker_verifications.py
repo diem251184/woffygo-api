@@ -47,18 +47,98 @@ def _assert_review_version(v: WalkerVerification, reviewed_version: str) -> None
 
 def _suspend_provider_availability(db: Session, user_id: int) -> None:
     """Desactiva disponibilidad en la misma transaccion del cambio KYC."""
-    profile = db.query(WalkerProfile).filter(WalkerProfile.user_id == user_id).first()
+    profile = (
+        db.query(WalkerProfile)
+        .filter(WalkerProfile.user_id == user_id)
+        .with_for_update()
+        .populate_existing()
+        .one_or_none()
+    )
     if profile is not None:
         profile.is_online = False
 
-def _get_or_create_verification(db: Session, user_id: int) -> WalkerVerification:
-    v = db.query(WalkerVerification).filter(WalkerVerification.user_id == user_id).first()
-    if not v:
+def _lock_kyc_provider(
+    db: Session,
+    user_id: int,
+    *,
+    error_status: int = 403,
+) -> User:
+    """Serialize KYC with availability and personal review."""
+    user = (
+        db.query(User)
+        .filter(User.id == user_id)
+        .with_for_update()
+        .populate_existing()
+        .one_or_none()
+    )
+
+    if (
+        user is None
+        or not user.is_active
+        or user.role != UserRole.WALKER
+    ):
+        raise HTTPException(
+            status_code=error_status,
+            detail="Prestador no habilitado.",
+        )
+
+    return user
+
+
+def _get_or_create_verification(
+    db: Session, user_id: int
+) -> WalkerVerification:
+    _lock_kyc_provider(db, user_id)
+
+    v = (
+        db.query(WalkerVerification)
+        .filter(WalkerVerification.user_id == user_id)
+        .with_for_update()
+        .populate_existing()
+        .one_or_none()
+    )
+
+    if v is None:
         v = WalkerVerification(user_id=user_id)
         db.add(v)
-        db.commit()
-        db.refresh(v)
+        db.flush()
+
     return v
+
+
+def _get_verification_for_decision(
+    db: Session, verification_id: int
+):
+    owner_id = (
+        db.query(WalkerVerification.user_id)
+        .filter(WalkerVerification.id == verification_id)
+        .scalar()
+    )
+
+    if owner_id is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Verificacion no encontrada",
+        )
+
+    target_user = _lock_kyc_provider(
+        db, owner_id, error_status=409
+    )
+
+    v = db.get(
+        WalkerVerification,
+        verification_id,
+        with_for_update=True,
+        populate_existing=True,
+    )
+
+    if v is None or v.user_id != target_user.id:
+        raise HTTPException(
+            status_code=409,
+            detail="La verificacion cambio durante la revision.",
+        )
+
+    return v, target_user
 
 def _fill_user_data(out: WalkerVerificationOut, u: User | None) -> WalkerVerificationOut:
     if u:
@@ -72,7 +152,7 @@ def _fill_user_data(out: WalkerVerificationOut, u: User | None) -> WalkerVerific
     return out
 
 @router.post("/upload/identity", response_model=WalkerVerificationOut)
-async def upload_identity(
+def upload_identity(
     dni_front: UploadFile = File(...),
     dni_back: UploadFile = File(...),
     selfie: UploadFile = File(...),
@@ -89,9 +169,9 @@ async def upload_identity(
     uploaded_attempts = []
     commit_attempted = False
     try:
-        v.dni_front_url = upload_kyc_document(await dni_front.read(), current_user.id, "dni_front", register_attempt=uploaded_attempts.append)
-        v.dni_back_url = upload_kyc_document(await dni_back.read(), current_user.id, "dni_back", register_attempt=uploaded_attempts.append)
-        v.selfie_url = upload_kyc_document(await selfie.read(), current_user.id, "selfie", register_attempt=uploaded_attempts.append)
+        v.dni_front_url = upload_kyc_document(dni_front.file.read(), current_user.id, "dni_front", register_attempt=uploaded_attempts.append)
+        v.dni_back_url = upload_kyc_document(dni_back.file.read(), current_user.id, "dni_back", register_attempt=uploaded_attempts.append)
+        v.selfie_url = upload_kyc_document(selfie.file.read(), current_user.id, "selfie", register_attempt=uploaded_attempts.append)
         v.identity_status = DocumentStatus.PENDING
         v.status = WalkerVerificationStatus.PENDING
         _suspend_provider_availability(db, current_user.id)
@@ -114,7 +194,7 @@ async def upload_identity(
     return _fill_user_data(WalkerVerificationOut.model_validate(v), current_user)
 
 @router.post("/upload/license", response_model=WalkerVerificationOut)
-async def upload_license(
+def upload_license(
     license_number: str = Form(...),
     license_class: str = Form(...),
     license_jurisdiction: str = Form(...),
@@ -132,8 +212,8 @@ async def upload_license(
         v.license_class = license_class
         v.license_jurisdiction = license_jurisdiction
         v.license_expiration = datetime.strptime(license_expiration, "%Y-%m-%d").date()
-        v.license_front_url = upload_kyc_document(await license_front.read(), current_user.id, "license_front", register_attempt=uploaded_attempts.append)
-        v.license_back_url = upload_kyc_document(await license_back.read(), current_user.id, "license_back", register_attempt=uploaded_attempts.append)
+        v.license_front_url = upload_kyc_document(license_front.file.read(), current_user.id, "license_front", register_attempt=uploaded_attempts.append)
+        v.license_back_url = upload_kyc_document(license_back.file.read(), current_user.id, "license_back", register_attempt=uploaded_attempts.append)
         v.license_status = DocumentStatus.PENDING
         v.status = WalkerVerificationStatus.PENDING
         _suspend_provider_availability(db, current_user.id)
@@ -156,7 +236,7 @@ async def upload_license(
     return _fill_user_data(WalkerVerificationOut.model_validate(v), current_user)
 
 @router.post("/upload/vehicle", response_model=WalkerVerificationOut)
-async def upload_vehicle(
+def upload_vehicle(
     vehicle_plate: str = Form(...),
     vehicle_brand: str = Form(...),
     vehicle_model: str = Form(...),
@@ -167,9 +247,9 @@ async def upload_vehicle(
     current_user: User = Depends(require_role(UserRole.WALKER)),
     db: Session = Depends(get_db),
 ):
+    v = _get_or_create_verification(db, current_user.id)
     if current_user.service_type == "transport" and vehicle_insurance is None:
         raise HTTPException(status_code=422, detail="El seguro del vehículo es obligatorio para Woofy Traslados.")
-    v = _get_or_create_verification(db, current_user.id)
     uploaded_attempts = []
     commit_attempted = False
     try:
@@ -177,10 +257,10 @@ async def upload_vehicle(
         v.vehicle_brand = vehicle_brand
         v.vehicle_model = vehicle_model
         v.vehicle_year = vehicle_year
-        v.vehicle_photo_url = upload_kyc_document(await vehicle_photo.read(), current_user.id, "vehicle_photo", register_attempt=uploaded_attempts.append)
-        v.vehicle_cedula_url = upload_kyc_document(await vehicle_cedula.read(), current_user.id, "vehicle_cedula", register_attempt=uploaded_attempts.append)
+        v.vehicle_photo_url = upload_kyc_document(vehicle_photo.file.read(), current_user.id, "vehicle_photo", register_attempt=uploaded_attempts.append)
+        v.vehicle_cedula_url = upload_kyc_document(vehicle_cedula.file.read(), current_user.id, "vehicle_cedula", register_attempt=uploaded_attempts.append)
         if vehicle_insurance:
-            v.vehicle_insurance_url = upload_kyc_document(await vehicle_insurance.read(), current_user.id, "vehicle_insurance", register_attempt=uploaded_attempts.append)
+            v.vehicle_insurance_url = upload_kyc_document(vehicle_insurance.file.read(), current_user.id, "vehicle_insurance", register_attempt=uploaded_attempts.append)
 
         v.vehicle_status = DocumentStatus.PENDING
         v.status = WalkerVerificationStatus.PENDING
@@ -261,11 +341,7 @@ def approve_block(
     current_user: User = Depends(require_role(UserRole.ADMIN)),
     db: Session = Depends(get_db),
 ):
-    v = db.get(WalkerVerification, verification_id, with_for_update=True, populate_existing=True)
-    if not v:
-        raise HTTPException(status_code=404, detail="Verificacion no encontrada")
-
-    target_user = db.get(User, v.user_id)
+    v, target_user = _get_verification_for_decision(db, verification_id)
     if target_user is None or not target_user.is_active:
         raise HTTPException(
             status_code=409,
@@ -374,7 +450,7 @@ def approve_block(
 
     if notify_approval and target_user:
         try:
-            push.send_to_user(db=db, user_id=target_user.id, title="Cuenta Aprobada", body="Tu cuenta esta 100% verificada. Ya podes operar.", data={"type": "kyc_approved"})
+            push.send_to_user(db=db, user_id=target_user.id, title="Cuenta Aprobada", body="Tu documentacion KYC fue aprobada. Revisa tu estado de habilitacion en la aplicacion.", data={"type": "kyc_approved"})
         except Exception:
             # La aprobacion confirmada no depende del servicio push.
             pass
@@ -390,11 +466,7 @@ def reject_block(
     current_user: User = Depends(require_role(UserRole.ADMIN)),
     db: Session = Depends(get_db),
 ):
-    v = db.get(WalkerVerification, verification_id, with_for_update=True, populate_existing=True)
-    if not v:
-        raise HTTPException(status_code=404, detail="Verificacion no encontrada")
-
-    target_user = db.get(User, v.user_id)
+    v, target_user = _get_verification_for_decision(db, verification_id)
     if target_user is None or not target_user.is_active:
         raise HTTPException(status_code=409, detail="Cuenta inactiva o inexistente.")
     if target_user.service_type not in ("walk", "transport"):
@@ -428,6 +500,7 @@ def reject_block(
 
     v.status = WalkerVerificationStatus.REJECTED
     v.rejection_reason = body.reason
+    _suspend_provider_availability(db, v.user_id)
     db.commit()
     db.refresh(v)
 

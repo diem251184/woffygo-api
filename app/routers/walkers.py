@@ -151,6 +151,34 @@ def toggle_online(
     current_user: User = Depends(require_role(UserRole.WALKER)),
     db: Session = Depends(get_db),
 ) -> WalkerProfile:
+    # Serialize with personal profile review submissions.
+    locked_user = (
+        db.query(User)
+        .filter(User.id == current_user.id)
+        .with_for_update()
+        .populate_existing()
+        .one_or_none()
+    )
+
+    if (
+        locked_user is None
+        or not locked_user.is_active
+        or locked_user.role != UserRole.WALKER
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Prestador no habilitado.",
+        )
+
+    current_user = locked_user
+
+    if payload.is_online:
+        from app.services.profile_service_access import (
+            ensure_profile_services_enabled,
+        )
+
+        ensure_profile_services_enabled(current_user)
+
     profile = _get_or_404_profile(db, current_user)
 
     # Bloqueo de seguridad: solo paseadores con KYC aprobado pueden ponerse online

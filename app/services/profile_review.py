@@ -9,7 +9,8 @@ from datetime import date, datetime
 from fastapi import HTTPException, status
 from sqlalchemy.orm import Session
 
-from app.models.user import User
+from app.models.user import User, UserRole
+from app.models.walker_profile import WalkerProfile
 from app.models.user_profile_review import UserProfileReview
 
 
@@ -76,6 +77,7 @@ def request_profile_review(
         db.query(User)
         .filter(User.id == user_id)
         .with_for_update()
+        .populate_existing()
         .one_or_none()
     )
     if user is None:
@@ -133,6 +135,21 @@ def request_profile_review(
     )
 
     user.profile_review_status = "pending"
+
+    # Suspend provider availability in the same transaction.
+    # No-op submissions return before reaching this point.
+    if user.role == UserRole.WALKER:
+        profile = (
+            db.query(WalkerProfile)
+            .filter(WalkerProfile.user_id == user.id)
+            .with_for_update()
+            .populate_existing()
+            .one_or_none()
+        )
+
+        if profile is not None:
+            profile.is_online = False
+
 
     db.add(review)
     db.add(user)
