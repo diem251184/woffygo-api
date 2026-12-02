@@ -331,7 +331,7 @@ def create_booking(db: Session, owner: User, payload: BookingCreate) -> Booking:
     try:
         notify_nearby_providers_new_booking(db, booking, pets)
     except Exception as e:
-        print(f"[push] Error notificando proveedores: {e}")
+        print("[push] Error notificando proveedores:", type(e).__name__)
 
     return booking
 
@@ -1640,7 +1640,57 @@ WALK_MAX_RADIUS_KM = 6
 
 
 def notify_nearby_providers_new_booking(db: Session, booking: Booking, pets: list) -> None:
+    from sqlalchemy import bindparam
+    from sqlalchemy.orm import joinedload
+
+    # Refresh persisted booking and pet conditions after creation.
+    booking = (
+        db.query(Booking)
+        .options(
+            joinedload(Booking.booking_pets)
+            .joinedload(BookingPet.pet)
+        )
+        .filter(Booking.id == booking.id)
+        .populate_existing()
+        .one_or_none()
+    )
+
+    if booking is None or booking.service_type not in (
+        ServiceType.WALK, ServiceType.TRANSPORT
+    ):
+        return
+
     is_transport = booking.service_type == ServiceType.TRANSPORT
+    associations = list(booking.booking_pets)
+
+    if (
+        not associations
+        or len({a.pet_id for a in associations}) != len(associations)
+    ):
+        return
+
+    pets = [a.pet for a in associations]
+
+    for pet in pets:
+        if (
+            pet is None
+            or pet.owner_id != booking.owner_id
+            or pet.species not in ("dog", "cat")
+            or type(pet.has_special_needs) is not bool
+        ):
+            return
+
+        if pet.has_special_needs and not (pet.notes or "").strip():
+            return
+
+        if pet.species == "dog" and type(pet.is_ppp) is not bool:
+            return
+
+        if pet.species == "cat" and (
+            not is_transport
+            or (pet.is_ppp is not None and pet.is_ppp is not False)
+        ):
+            return
 
     sql = text(
         """
@@ -1649,6 +1699,13 @@ def notify_nearby_providers_new_booking(db: Session, booking: Booking, pets: lis
         JOIN users u ON u.id = wp.user_id
         WHERE wp.is_online = true
           AND u.is_active = true
+          AND u.role = :provider_role
+          AND EXISTS (
+              SELECT 1 FROM bookings requested_b
+              WHERE requested_b.id = :booking_id
+                AND requested_b.status = :requested_status
+                AND requested_b.provider_id IS NULL
+          )
           AND u.profile_review_status = 'clear'
           AND u.service_type = :provider_service_type
           AND NOT EXISTS (
@@ -1670,6 +1727,7 @@ def notify_nearby_providers_new_booking(db: Session, booking: Booking, pets: lis
               :is_transport = true
               OR (
                   wp.current_location IS NOT NULL
+                  AND wp.search_radius_km > 0
                   AND ST_DWithin(
                       wp.current_location,
                       (SELECT pickup_location FROM bookings WHERE id = :booking_id),
@@ -1678,6 +1736,11 @@ def notify_nearby_providers_new_booking(db: Session, booking: Booking, pets: lis
               )
           )
         """
+    ).bindparams(
+        bindparam("provider_role", type_=User.__table__.c.role.type),
+        bindparam("requested_status", type_=Booking.__table__.c.status.type),
+        bindparam("accepted_status", type_=Booking.__table__.c.status.type),
+        bindparam("in_progress_status", type_=Booking.__table__.c.status.type),
     )
     # Conservar las restricciones declaradas al crear la reserva.
     # Los datos actuales de las mascotas siguen siendo obligatorios.
@@ -1693,8 +1756,10 @@ def notify_nearby_providers_new_booking(db: Session, booking: Booking, pets: lis
             "booking_id": booking.id,
             "is_transport": is_transport,
             "provider_service_type": "transport" if is_transport else "walk",
-            "accepted_status": BookingStatus.ACCEPTED.value,
-            "in_progress_status": BookingStatus.IN_PROGRESS.value,
+            "provider_role": UserRole.WALKER,
+            "requested_status": BookingStatus.REQUESTED,
+            "accepted_status": BookingStatus.ACCEPTED,
+            "in_progress_status": BookingStatus.IN_PROGRESS,
             "has_cats": (
                 any(p.species == "cat" for p in pets)
                 or any(s.get("species") == "cat" for s in snapshots)
@@ -1713,7 +1778,50 @@ def notify_nearby_providers_new_booking(db: Session, booking: Booking, pets: lis
             "walk_max_radius_km": WALK_MAX_RADIUS_KM,
         },
     ).all()
-    candidate_ids = [r.user_id for r in rows]
+    candidate_ids = sorted({r.user_id for r in rows})
+
+    if candidate_ids:
+        profiles = (
+            db.query(WalkerProfile)
+            .join(User, User.id == WalkerProfile.user_id)
+            .filter(
+                WalkerProfile.user_id.in_(candidate_ids),
+                WalkerProfile.is_online.is_(True),
+                User.role == UserRole.WALKER,
+                User.is_active.is_(True),
+                User.profile_review_status == "clear",
+                User.service_type == ("transport" if is_transport else "walk"),
+            )
+            .populate_existing()
+            .all()
+        )
+
+        candidate_ids = [
+            profile.user_id
+            for profile in profiles
+            if all(
+                (
+                    not pet.has_special_needs
+                    or profile.accepts_special_needs is True
+                )
+                and (
+                    pet.species != "dog"
+                    or pet.is_ppp is False
+                    or profile.accepts_ppp is True
+                )
+                and (
+                    pet.species != "cat"
+                    or profile.accepts_cats is True
+                )
+                for pet in pets
+            )
+            and all(
+                is_booking_pet_snapshot_compatible(
+                    association, profile, booking.service_type
+                )
+                for association in associations
+            )
+        ]
 
     # Solo notificar a prestadores con KYC operativo aprobado.
     # Reutilizar la misma validacion aplicada al aceptar.
@@ -1726,6 +1834,7 @@ def notify_nearby_providers_new_booking(db: Session, booking: Booking, pets: lis
                 WalkerVerification.user_id.asc(),
                 WalkerVerification.id.desc(),
             )
+            .populate_existing()
             .all()
         )
         verification_by_user = {}
@@ -1769,13 +1878,12 @@ def notify_nearby_providers_new_booking(db: Session, booking: Booking, pets: lis
         ]
 
     if user_ids:
-        pets_names = ", ".join(p.name for p in pets)
-        if is_transport:
-            title = "Nueva solicitud de traslado"
-            body = f"{pets_names}\n{booking.pickup_address}"
-        else:
-            title = "Nueva solicitud de paseo"
-            body = f"{pets_names} · {booking.duration_minutes} min\n{booking.pickup_address}"
+        title = (
+            "Nueva solicitud de traslado"
+            if is_transport
+            else "Nueva solicitud de paseo"
+        )
+        body = "Abrí Woffy Go para consultar los detalles."
 
         push.send_to_users(
             db,

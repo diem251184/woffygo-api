@@ -173,21 +173,33 @@ def register_device_token(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    from sqlalchemy import func, text
+
+    # Serialize registration, reassignment and revocation.
+    db.execute(text("SELECT pg_advisory_xact_lock(145, 5201)"))
+
     db.query(DeviceToken).filter(
         DeviceToken.user_id == current_user.id,
         DeviceToken.token != payload.token,
         DeviceToken.is_active.is_(True),
-    ).update({"is_active": False}, synchronize_session=False)
+    ).update(
+        {"is_active": False},
+        synchronize_session=False,
+    )
 
     existing = (
         db.query(DeviceToken)
         .filter(DeviceToken.token == payload.token)
+        .with_for_update()
+        .populate_existing()
         .first()
     )
+
     if existing is not None:
         existing.user_id = current_user.id
         existing.platform = payload.platform
         existing.is_active = True
+        existing.updated_at = func.clock_timestamp()
     else:
         db.add(DeviceToken(
             user_id=current_user.id,
@@ -195,6 +207,30 @@ def register_device_token(
             platform=payload.platform,
             is_active=True,
         ))
+
+    db.commit()
+
+
+@router.post("/device-token/revoke", status_code=status.HTTP_204_NO_CONTENT)
+def revoke_device_token(
+    payload: DeviceTokenCreate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from sqlalchemy import text
+
+    db.execute(text("SELECT pg_advisory_xact_lock(145, 5201)"))
+
+    # Idempotent and limited to the authenticated owner.
+    db.query(DeviceToken).filter(
+        DeviceToken.user_id == current_user.id,
+        DeviceToken.token == payload.token,
+        DeviceToken.is_active.is_(True),
+    ).update(
+        {"is_active": False},
+        synchronize_session=False,
+    )
+
     db.commit()
 
 

@@ -15,41 +15,64 @@ from app.models.user import User, UserRole
 EXPO_PUSH_URL = "https://exp.host/--/api/v2/push/send"
 
 
-def _get_tokens_for_user(db: Session, user_id: int) -> list[str]:
-    """Devuelve los tokens activos de un usuario."""
-    rows = (
-        db.query(DeviceToken.token)
-        .filter(DeviceToken.user_id == user_id)
-        .filter(DeviceToken.is_active.is_(True))
-        .all()
-    )
-    return [r[0] for r in rows]
+def _get_tokens_for_user(db: Session, user_id: int) -> list:
+    return _get_tokens_for_users(db, [user_id]).get(user_id, [])
 
 
-def _get_tokens_for_users(db: Session, user_ids: list[int]) -> dict[int, list[str]]:
-    """Devuelve un dict {user_id: [tokens]} para varios usuarios."""
+def _get_tokens_for_users(db: Session, user_ids: list[int]) -> dict:
     if not user_ids:
         return {}
+
     rows = (
-        db.query(DeviceToken.user_id, DeviceToken.token)
+        db.query(
+            DeviceToken.user_id,
+            DeviceToken.token,
+            DeviceToken.updated_at,
+        )
+        .join(User, User.id == DeviceToken.user_id)
         .filter(DeviceToken.user_id.in_(user_ids))
         .filter(DeviceToken.is_active.is_(True))
+        .filter(User.is_active.is_(True))
         .all()
     )
-    result: dict[int, list[str]] = {}
-    for user_id, token in rows:
-        result.setdefault(user_id, []).append(token)
+
+    result = {}
+
+    for user_id, token, updated_at in rows:
+        result.setdefault(user_id, []).append(
+            (user_id, token, updated_at)
+        )
+
     return result
 
 
-def _deactivate_tokens(db: Session, tokens: list[str]) -> None:
-    """Marca tokens como inactivos (para los que Expo reporta error)."""
-    if not tokens:
+def _deactivate_tokens(db: Session, bindings: list) -> None:
+    if not bindings:
         return
-    db.query(DeviceToken).filter(DeviceToken.token.in_(tokens)).update(
-        {DeviceToken.is_active: False}, synchronize_session=False
-    )
-    db.commit()
+
+    try:
+        # Never commit the caller's pending business transaction.
+        bind = db.get_bind()
+
+        if hasattr(bind, "engine"):
+            bind = bind.engine
+
+        with Session(bind=bind) as cleanup:
+            for user_id, token, updated_at in bindings:
+                cleanup.query(DeviceToken).filter(
+                    DeviceToken.user_id == user_id,
+                    DeviceToken.token == token,
+                    DeviceToken.updated_at == updated_at,
+                    DeviceToken.is_active.is_(True),
+                ).update(
+                    {DeviceToken.is_active: False},
+                    synchronize_session=False,
+                )
+
+            cleanup.commit()
+
+    except Exception as exc:
+        print("[push] Error actualizando dispositivo:", type(exc).__name__)
 
 
 def _send_batch(messages: list[dict]) -> list[dict]:
@@ -69,14 +92,26 @@ def _send_batch(messages: list[dict]) -> list[dict]:
                 },
             )
             if response.status_code >= 400:
-                print(f"[push] ERROR {response.status_code}: {response.text}")
+                print(f"[push] HTTP {response.status_code}")
             response.raise_for_status()
             data = response.json()
-            if isinstance(data, dict) and "data" in data:
-                return data["data"]
-            return data if isinstance(data, list) else []
+            tickets = data.get("data") if isinstance(data, dict) else data
+
+            # Expo may return a single ticket as an object.
+            if isinstance(tickets, dict) and len(messages) == 1:
+                tickets = [tickets]
+
+            if (
+                not isinstance(tickets, list)
+                or len(tickets) != len(messages)
+                or any(not isinstance(ticket, dict) for ticket in tickets)
+            ):
+                print("[push] Respuesta no conciliada")
+                return []
+
+            return tickets
     except Exception as e:
-        print(f"[push] Error enviando a Expo: {e}")
+        print("[push] Error enviando a Expo:", type(e).__name__)
         return []
 
 
@@ -103,14 +138,7 @@ def send_to_user(
     body: str,
     data: dict | None = None,
 ) -> int:
-    """Envia una push a todas las devices activas de un usuario. Devuelve cuantos envios intento."""
-    tokens = _get_tokens_for_user(db, user_id)
-    if not tokens:
-        return 0
-    messages = [_build_message(t, title, body, data) for t in tokens]
-    results = _send_batch(messages)
-    _handle_results(db, tokens, results)
-    return len(tokens)
+    return send_to_users(db, [user_id], title, body, data)
 
 
 def send_to_users(
@@ -120,26 +148,31 @@ def send_to_users(
     body: str,
     data: dict | None = None,
 ) -> int:
-    """Envia push a multiples usuarios. Devuelve cuantos envios intento."""
-    if not user_ids:
-        return 0
     user_tokens = _get_tokens_for_users(db, user_ids)
-    all_tokens: list[str] = []
-    all_messages: list[dict] = []
-    for uid, tokens in user_tokens.items():
-        for t in tokens:
-            all_tokens.append(t)
-            all_messages.append(_build_message(t, title, body, data))
-    if not all_messages:
-        return 0
-    total_sent = 0
-    for i in range(0, len(all_messages), 100):
-        chunk_msgs = all_messages[i:i+100]
-        chunk_tokens = all_tokens[i:i+100]
-        results = _send_batch(chunk_msgs)
-        _handle_results(db, chunk_tokens, results)
-        total_sent += len(chunk_msgs)
-    return total_sent
+
+    bindings = []
+    messages = []
+
+    for uid, records in user_tokens.items():
+        for record in records:
+            _, token, _ = record
+
+            # The server, not the caller, determines the recipient.
+            payload = dict(data or {})
+            payload["recipient_id"] = uid
+
+            bindings.append(record)
+            messages.append(_build_message(token, title, body, payload))
+
+    total_attempted = 0
+
+    for i in range(0, len(messages), 100):
+        chunk = messages[i:i+100]
+        results = _send_batch(chunk)
+        _handle_results(db, bindings[i:i+100], results)
+        total_attempted += len(chunk)
+
+    return total_attempted
 
 
 def send_to_admins(
@@ -156,17 +189,25 @@ def send_to_admins(
     return send_to_users(db, admin_ids, title, body, data)
 
 
-def _handle_results(db: Session, tokens: list[str], results: list[dict]) -> None:
-    """Desactiva tokens que Expo reporta como invalidos."""
-    invalid_tokens: list[str] = []
-    for token, result in zip(tokens, results):
-        if not isinstance(result, dict):
-            continue
-        status = result.get("status")
-        if status == "error":
-            details = result.get("details") or {}
-            error_code = details.get("error")
-            if error_code in ("DeviceNotRegistered", "InvalidCredentials"):
-                invalid_tokens.append(token)
-    if invalid_tokens:
-        _deactivate_tokens(db, invalid_tokens)
+def _handle_results(db: Session, bindings: list, results: list[dict]) -> None:
+    if (
+        not isinstance(results, list)
+        or len(bindings) != len(results)
+        or any(not isinstance(result, dict) for result in results)
+    ):
+        return
+
+    invalid = []
+
+    for binding, result in zip(bindings, results):
+        details = result.get("details")
+
+        if (
+            result.get("status") == "error"
+            and isinstance(details, dict)
+            and details.get("error") == "DeviceNotRegistered"
+        ):
+            invalid.append(binding)
+
+    if invalid:
+        _deactivate_tokens(db, invalid)
