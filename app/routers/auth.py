@@ -5,6 +5,7 @@ from fastapi.responses import HTMLResponse
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.core.auth_rate_limit import auth_rate_limit
 from app.core.database import get_db
 from app.core.deps import get_current_user
 from app.core.security import (
@@ -18,6 +19,8 @@ from app.models.password_reset_token import PasswordResetToken
 from app.models.user import User, UserRole
 from app.schemas.user import (
     ForgotPasswordRequest,
+    RegistrationEmailRequest,
+    VerifiedUserCreate,
     PasswordResetResponse,
     ResetPasswordRequest,
     Token,
@@ -30,14 +33,72 @@ from app.schemas.device_token import DeviceTokenCreate
 from app.models.device_token import DeviceToken
 from app.services import account
 from app.services import email as email_service
+from app.services import registration_email
 
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
-@router.post("/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
-def register(payload: UserCreate, db: Session = Depends(get_db)) -> User:
-    existing = db.query(User).filter(User.email == payload.email).first()
+ALLOWED_REGISTRATION_EMAIL_DOMAINS = frozenset({
+    "gmail.com",
+    "hotmail.com",
+    "outlook.com",
+    "live.com",
+    "yahoo.com",
+    "icloud.com",
+    "proton.me",
+    "protonmail.com",
+    "aol.com",
+})
+
+
+def _registration_email_domain_allowed(email: str) -> bool:
+    local, separator, domain = str(email).rpartition("@")
+    return bool(
+        local
+        and separator
+        and domain.lower() in ALLOWED_REGISTRATION_EMAIL_DOMAINS
+    )
+
+
+@router.post(
+    "/register/email-code", dependencies=[Depends(auth_rate_limit("registration_code"))],
+    response_model=PasswordResetResponse,
+)
+def request_registration_email_code(
+    payload: RegistrationEmailRequest,
+    db: Session = Depends(get_db),
+) -> PasswordResetResponse:
+    if not _registration_email_domain_allowed(payload.email):
+        raise HTTPException(
+            status_code=422,
+            detail="El dominio del correo no esta autorizado.",
+        )
+
+    registration_email.request_code(db, payload.email)
+
+    return PasswordResetResponse(
+        message=(
+            "Si el correo puede utilizarse, "
+            "recibiras un codigo de verificacion."
+        )
+    )
+
+
+@router.post("/register", dependencies=[Depends(auth_rate_limit("registration"))], response_model=UserResponse, status_code=status.HTTP_201_CREATED)
+def register(payload: VerifiedUserCreate, db: Session = Depends(get_db)) -> User:
+    if not _registration_email_domain_allowed(payload.email):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "El dominio del correo no está autorizado. "
+                "Usá un correo válido de un proveedor admitido. "
+                "No se permiten correos temporales o desechables."
+            ),
+        )
+
+    email = registration_email.canonical_email(payload.email)
+    existing = registration_email.find_existing_user(db, email)
     if existing is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -50,8 +111,13 @@ def register(payload: UserCreate, db: Session = Depends(get_db)) -> User:
             detail="No se puede registrar un administrador publicamente",
         )
 
+    verified_at = registration_email.consume_code(
+        db, email, payload.verification_code
+    )
+
     user = User(
-        email=payload.email,
+        email=email,
+        email_verified_at=verified_at,
         password_hash=hash_password(payload.password),
         full_name=payload.full_name,
         phone=payload.phone,
@@ -68,7 +134,7 @@ def register(payload: UserCreate, db: Session = Depends(get_db)) -> User:
     return user
 
 
-@router.post("/login", response_model=Token)
+@router.post("/login", dependencies=[Depends(auth_rate_limit("login"))], response_model=Token)
 def login(payload: UserLogin, db: Session = Depends(get_db)) -> Token:
     user = db.query(User).filter(User.email == payload.email).first()
     if user is None or not verify_password(payload.password, user.password_hash):
@@ -82,7 +148,13 @@ def login(payload: UserLogin, db: Session = Depends(get_db)) -> Token:
             detail="Usuario desactivado",
         )
 
-    token = create_access_token(user.id, {"role": user.role.value})
+    token = create_access_token(
+        user.id,
+        {
+            "role": user.role.value,
+            "session_version": user.auth_session_version,
+        },
+    )
     return Token(access_token=token, user=user)
 
 
@@ -173,6 +245,29 @@ def register_device_token(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    # Serializar el registro push con el restablecimiento.
+    push_user_id = current_user.id
+    push_session_version = current_user.auth_session_version
+
+    push_locked_user = (
+        db.query(User)
+        .filter(User.id == push_user_id)
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
+
+    if (
+        push_locked_user is None
+        or not push_locked_user.is_active
+        or push_locked_user.auth_session_version
+        != push_session_version
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Sesion invalidada",
+        )
+
     from sqlalchemy import func, text
 
     # Serialize registration, reassignment and revocation.
@@ -234,15 +329,44 @@ def revoke_device_token(
     db.commit()
 
 
-@router.post("/forgot-password", response_model=PasswordResetResponse)
+@router.post("/forgot-password", dependencies=[Depends(auth_rate_limit("forgot_password"))], response_model=PasswordResetResponse)
 def forgot_password(
     payload: ForgotPasswordRequest,
     db: Session = Depends(get_db),
 ) -> PasswordResetResponse:
-    user = db.query(User).filter(User.email == payload.email).first()
+    user = (
+        db.query(User)
+        .filter(User.email == payload.email)
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
 
     if user is not None and user.is_active:
         now = datetime.now(timezone.utc)
+
+        recent_tokens = db.query(PasswordResetToken).filter(
+            PasswordResetToken.user_id == user.id,
+            PasswordResetToken.created_at >= now - timedelta(hours=1),
+        )
+
+        too_soon = recent_tokens.filter(
+            PasswordResetToken.created_at >= now - timedelta(seconds=60),
+        ).first() is not None
+
+        if too_soon or recent_tokens.count() >= 5:
+            db.rollback()
+            return PasswordResetResponse(
+                message="Si el email esta registrado, te enviamos un link para restablecer la contrasena."
+            )
+
+        from app.core.auth_rate_limit import reserve_auth_email
+        if not reserve_auth_email(db, "forgot_password"):
+            db.rollback()
+            return PasswordResetResponse(
+                message="Si el email esta registrado, te enviamos un link para restablecer la contrasena."
+            )
+
         (
             db.query(PasswordResetToken)
             .filter(PasswordResetToken.user_id == user.id)
@@ -272,16 +396,47 @@ def forgot_password(
     )
 
 
-@router.post("/reset-password", response_model=PasswordResetResponse)
+@router.post("/reset-password", dependencies=[Depends(auth_rate_limit("reset_password"))], response_model=PasswordResetResponse)
 def reset_password(
     payload: ResetPasswordRequest,
     db: Session = Depends(get_db),
 ) -> PasswordResetResponse:
     token_hash = hash_reset_token(payload.token)
 
+    user_id = (
+        db.query(PasswordResetToken.user_id)
+        .filter(PasswordResetToken.token_hash == token_hash)
+        .scalar()
+    )
+
+    if user_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Token invalido o expirado",
+        )
+
+    user = (
+        db.query(User)
+        .filter(User.id == user_id)
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
+
+    if user is None or not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Token invalido o expirado",
+        )
+
     row = (
         db.query(PasswordResetToken)
-        .filter(PasswordResetToken.token_hash == token_hash)
+        .filter(
+            PasswordResetToken.token_hash == token_hash,
+            PasswordResetToken.user_id == user.id,
+        )
+        .with_for_update()
+        .populate_existing()
         .first()
     )
 
@@ -303,21 +458,33 @@ def reset_password(
             detail="Este link ya fue usado",
         )
 
-    if expires_at < now:
+    if expires_at <= now:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Token expirado",
         )
 
-    user = db.query(User).filter(User.id == row.user_id).first()
-    if user is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Usuario no encontrado",
-        )
-
     user.password_hash = hash_password(payload.new_password)
     row.used_at = now
+
+    db.query(PasswordResetToken).filter(
+        PasswordResetToken.user_id == user.id,
+        PasswordResetToken.id != row.id,
+        PasswordResetToken.used_at.is_(None),
+    ).update(
+        {PasswordResetToken.used_at: now},
+        synchronize_session=False,
+    )
+
+    # Invalidar dispositivos junto con el cambio de contrasena.
+    db.query(DeviceToken).filter(
+        DeviceToken.user_id == user.id,
+        DeviceToken.is_active.is_(True),
+    ).update(
+        {DeviceToken.is_active: False},
+        synchronize_session=False,
+    )
+
     db.commit()
 
     return PasswordResetResponse(
@@ -441,8 +608,38 @@ def _invalid_link_html() -> str:
 
 @router.get("/reset-redirect", response_class=HTMLResponse, include_in_schema=False)
 def reset_redirect(token: str = "") -> HTMLResponse:
+    # Admitir exclusivamente tokens URL-safe de 32 bytes.
+    if (
+        not isinstance(token, str)
+        or len(token) != 43
+        or any(
+            char not in
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+            for char in token
+        )
+    ):
+        return _private_reset_redirect_response(
+            HTMLResponse(
+                content="Enlace de recuperacion invalido.",
+                status_code=400,
+            )
+        )
+
     if not token or len(token) < 10:
-        return HTMLResponse(content=_invalid_link_html(), status_code=400)
+        return _private_reset_redirect_response(HTMLResponse(content=_invalid_link_html(), status_code=400))
 
     deep_link = f"woffygo://reset-password?token={token}"
-    return HTMLResponse(content=_redirect_html(deep_link))
+    return _private_reset_redirect_response(HTMLResponse(content=_redirect_html(deep_link)))
+
+
+def _private_reset_redirect_response(value):
+    from starlette.responses import Response, HTMLResponse
+
+    response = (
+        value
+        if isinstance(value, Response)
+        else HTMLResponse(content=value)
+    )
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response

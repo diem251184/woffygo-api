@@ -18,6 +18,10 @@ class User(Base):
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    auth_session_version: Mapped[int] = mapped_column(default=0, server_default="0", nullable=False)
+    email_verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, default=None
+    )
     full_name: Mapped[str] = mapped_column(String(120), nullable=False)
     phone: Mapped[str] = mapped_column(String(30), nullable=False)
     role: Mapped[UserRole] = mapped_column(
@@ -58,4 +62,34 @@ class User(Base):
         "PasswordResetToken",
         back_populates="user",
         cascade="all, delete-orphan",
+    )
+
+
+
+class RegistrationEmailChallenge(Base):
+    __tablename__ = "registration_email_challenges"
+
+    email: Mapped[str] = mapped_column(
+        String(255), primary_key=True
+    )
+    code_hash: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_sent_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    window_started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    sent_count: Mapped[int] = mapped_column(
+        default=0, nullable=False
+    )
+    failed_attempts: Mapped[int] = mapped_column(
+        default=0, nullable=False
+    )
+    used_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )

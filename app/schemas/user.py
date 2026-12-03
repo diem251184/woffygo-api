@@ -20,6 +20,18 @@ class UserCreate(UserBase):
     service_type: Literal["walk", "transport"] = "walk"
 
 
+class RegistrationEmailRequest(BaseModel):
+    email: EmailStr
+
+
+class VerifiedUserCreate(UserCreate):
+    verification_code: str = Field(
+        min_length=8,
+        max_length=8,
+        pattern=r"^[0-9]{8}$",
+    )
+
+
 class UserLogin(BaseModel):
     email: EmailStr
     password: str

@@ -21,6 +21,9 @@ from app.routers import profile_reviews_admin, profile_reviews_user
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from app.core.access_log_privacy import install_reset_access_log_filter
+    install_reset_access_log_filter()
+
     yield
 
 

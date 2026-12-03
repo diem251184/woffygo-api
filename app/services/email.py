@@ -42,13 +42,28 @@ def send_email(to: str, subject: str, html: str, text: str | None = None) -> boo
                 },
             )
             if response.status_code >= 400:
-                print(f"[email] ERROR {response.status_code}: {response.text}")
+                print(f"[email] ERROR HTTP {response.status_code}")
             response.raise_for_status()
             data = response.json()
-            print(f"[email] Enviado OK a {to} (id={data.get('id')})")
+            message_id = (
+                data.get('id')
+                if isinstance(data, dict)
+                else None
+            )
+            if (
+                not isinstance(message_id, str)
+                or not message_id
+                or any(
+                    c.isspace() or not c.isprintable()
+                    for c in message_id
+                )
+            ):
+                print("[email] Respuesta sin identificador valido")
+                return False
+            print("[email] Solicitud de envio aceptada")
             return True
     except Exception as e:
-        print(f"[email] Error enviando a Resend: {e}")
+        print("[email] Error de comunicacion con Resend")
         return False
 
 

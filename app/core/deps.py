@@ -13,6 +13,12 @@ from app.models.user import User, UserRole
 bearer_scheme = HTTPBearer(auto_error=False)
 
 
+def _session_version_matches(payload: dict, current_version: int) -> bool:
+    # Compatibilidad transitoria QA para JWT anteriores.
+    version = payload.get("session_version", None)
+    return type(version) is int and version >= 0 and version == current_version
+
+
 def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     db: Session = Depends(get_db),
@@ -47,7 +53,7 @@ def get_current_user(
             detail="Identificador de usuario invalido",
         )
 
-    user = db.get(User, user_id)
+    user = db.get(User, user_id, populate_existing=True)
     if user is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -57,6 +63,12 @@ def get_current_user(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Usuario desactivado",
+        )
+    if not _session_version_matches(payload, user.auth_session_version):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Sesion revocada. Inicia sesion nuevamente.",
+            headers={"WWW-Authenticate": "Bearer"},
         )
     return user
 
