@@ -57,6 +57,10 @@ app.include_router(reviews.router)
 app.include_router(safety_reports.router)
 app.include_router(app_info.router)
 app.include_router(walker_verifications.router)
+from app.routers import owner_verifications
+app.include_router(owner_verifications.router)
+from app.routers import owner_verifications_admin
+app.include_router(owner_verifications_admin.router)
 app.include_router(profile_reviews_user.router)
 app.include_router(profile_reviews_admin.router)
 

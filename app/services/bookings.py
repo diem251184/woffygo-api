@@ -90,6 +90,8 @@ def calculate_quote(
 
 
 def create_booking(db: Session, owner: User, payload: BookingCreate) -> Booking:
+    from app.services.owner_verification import ensure_owner_can_contract
+    owner = ensure_owner_can_contract(db, owner)
     from app.services.profile_service_access import ensure_profile_services_enabled
     ensure_profile_services_enabled(owner)
     scheduled_pickup = payload.scheduled_pickup_at

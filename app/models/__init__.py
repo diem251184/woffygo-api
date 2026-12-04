@@ -57,3 +57,12 @@ from app.models.pet_health_grace import (
     PetHealthGraceHistory,
     PetHealthGraceException,
 )
+
+
+from app.models.owner_verification import (
+    OwnerVerification,
+    OwnerVerificationHistory,
+)
+
+
+from app.models.owner_email_challenge import OwnerEmailChallenge

@@ -513,6 +513,8 @@ def create_checkout(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Solo el dueño de la reserva puede iniciar el pago",
         )
+    from app.services.owner_verification import ensure_owner_can_contract
+    owner = ensure_owner_can_contract(db, owner)
     if booking.status == BookingStatus.CANCELLED:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
