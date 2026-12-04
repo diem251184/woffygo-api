@@ -50,6 +50,10 @@ def upload_my_identity(
     current_user: User = Depends(require_role(UserRole.OWNER)),
     db: Session = Depends(get_db),
 ):
+    from app.core.auth_rate_limit import reserve_owner_kyc_attempt
+
+    reserve_owner_kyc_attempt(current_user.id)
+
     result = submit_identity(
         db,
         current_user,

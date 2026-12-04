@@ -35,6 +35,11 @@ app = FastAPI(
 )
 
 # CORS seguro compatible con clientes móviles Expo y web
+from app.core.kyc_upload_limit import OwnerKycUploadLimit
+
+# Limite exclusivo de carga documental del propietario.
+app.add_middleware(OwnerKycUploadLimit)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],

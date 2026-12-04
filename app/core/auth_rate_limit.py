@@ -262,3 +262,50 @@ def reserve_auth_email(db, scope: str) -> bool:
         ) from None
 
     return accepted is not None
+
+def reserve_owner_kyc_attempt(user_id: int) -> None:
+    """Limit authenticated owner uploads independently of KYC transactions."""
+    import hashlib
+    import hmac
+
+    try:
+        if type(user_id) is not int or user_id <= 0:
+            raise ValueError("Invalid owner identifier")
+
+        secret = settings.SECRET_KEY
+
+        if hasattr(secret, "get_secret_value"):
+            secret = secret.get_secret_value()
+
+        if not isinstance(secret, str) or not secret:
+            raise ValueError("Invalid rate limit configuration")
+
+        client_key = hmac.new(
+            secret.encode("utf-8"),
+            f"woffy-owner-kyc-upload-v1:{user_id}".encode("ascii"),
+            hashlib.sha256,
+        ).hexdigest()
+
+        allowed = consume_attempt(
+            engine,
+            "owner_kyc_upload",
+            client_key,
+            10,
+            3600,
+        )
+
+    except (SQLAlchemyError, ValueError, TypeError):
+        raise HTTPException(
+            status_code=503,
+            detail="Servicio temporalmente no disponible.",
+        ) from None
+
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                "Demasiados intentos de enviar documentacion. "
+                "Intenta nuevamente mas tarde."
+            ),
+            headers={"Retry-After": "3600"},
+        )
