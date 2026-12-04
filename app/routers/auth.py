@@ -342,7 +342,11 @@ def forgot_password(
         .first()
     )
 
-    if user is not None and user.is_active:
+    if (
+        user is not None
+        and user.is_active
+        and user.email_verified_at is not None
+    ):
         now = datetime.now(timezone.utc)
 
         recent_tokens = db.query(PasswordResetToken).filter(
@@ -423,7 +427,11 @@ def reset_password(
         .first()
     )
 
-    if user is None or not user.is_active:
+    if (
+        user is None
+        or not user.is_active
+        or user.email_verified_at is None
+    ):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Token invalido o expirado",
@@ -451,6 +459,22 @@ def reset_password(
     expires_at = row.expires_at
     if expires_at.tzinfo is None:
         expires_at = expires_at.replace(tzinfo=timezone.utc)
+
+    # A reset link must belong to the current verified email period.
+    verified_at = user.email_verified_at
+    issued_at = row.created_at
+
+    if verified_at.tzinfo is None:
+        verified_at = verified_at.replace(tzinfo=timezone.utc)
+
+    if issued_at is not None and issued_at.tzinfo is None:
+        issued_at = issued_at.replace(tzinfo=timezone.utc)
+
+    if issued_at is None or issued_at <= verified_at:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Token invalido o expirado",
+        )
 
     if row.used_at is not None:
         raise HTTPException(
