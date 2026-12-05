@@ -1271,6 +1271,81 @@ def sync_payment_from_mp(db: Session, mp_payment_id: str) -> Payment | None:
                 detail="El cobro ya pertenece a otro intento",
             )
 
+        # Acknowledge only an independently evidenced, already reconciled refund.
+        # Keep all historical review alerts and avoid any new financial write.
+        if (
+            new_status == PaymentStatus.REFUNDED
+            and payment_for_attempt.status == PaymentStatus.REFUNDED
+            and payment_for_attempt.mp_payment_id == str(mp_payment_id)
+        ):
+            valid = (
+                PAYMENT_RECONCILIATION_READY
+                and mp_payment.get("status") == "refunded"
+                and mp_payment.get("status_detail") in ("refunded", "by_admin")
+                and payment_for_attempt.mp_status_detail in ("refunded", "by_admin")
+                and payment_for_attempt.approved_at is not None
+                and payment_for_attempt.released_at is None
+                and payment_for_attempt.dispute_opened_at is None
+                and payment_for_attempt.dispute_resolved_at is None
+                and attempt.payment_id == payment_for_attempt.id
+                and attempt.mp_payment_id == str(mp_payment_id)
+                and attempt.status in ("approved", "manual_review")
+                and charge is not None
+                and charge.attempt_id == attempt.id
+                and charge.mp_payment_id == str(mp_payment_id)
+                and charge.status == PaymentStatus.REFUNDED.value
+                and raw_currency == charge.currency == attempt.currency == "ARS"
+                and charge_amount is not None
+                and charge_amount > 0
+                and charge_amount == charge.amount == attempt.amount == payment_for_attempt.amount
+            )
+            if valid:
+                try:
+                    refunded = Decimal(str(mp_payment.get("transaction_amount_refunded")))
+                    valid = (
+                        refunded.is_finite()
+                        and refunded.as_tuple().exponent >= -2
+                        and refunded == charge_amount
+                    )
+                except (ValueError, TypeError, ArithmeticError):
+                    valid = False
+            if valid:
+                valid = (
+                    db.query(PaymentAttempt.id).filter(
+                        PaymentAttempt.payment_id == payment_for_attempt.id
+                    ).count() == 1
+                    and db.query(PaymentAttemptCharge.id).join(
+                        PaymentAttempt,
+                        PaymentAttempt.id == PaymentAttemptCharge.attempt_id,
+                    ).filter(
+                        PaymentAttempt.payment_id == payment_for_attempt.id
+                    ).count() == 1
+                )
+            if valid:
+                for prefix, before, after in (
+                    ("mp-approved:", PaymentStatus.PENDING, PaymentStatus.APPROVED),
+                    ("mp-terminal-refund:", PaymentStatus.APPROVED, PaymentStatus.REFUNDED),
+                ):
+                    events = db.query(PaymentStatusEvent).filter(
+                        PaymentStatusEvent.payment_id == payment_for_attempt.id,
+                        PaymentStatusEvent.event_key == prefix + str(mp_payment_id),
+                    ).all()
+                    if not (
+                        len(events) == 1
+                        and events[0].event_source == "mercadopago"
+                        and events[0].previous_status == before.value
+                        and events[0].new_status == after.value
+                        and events[0].mp_payment_id == str(mp_payment_id)
+                    ):
+                        valid = False
+                        break
+            if valid:
+                return payment_for_attempt
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Transaccion registrada; conciliacion pendiente",
+            )
+
         if charge is None:
             charge = PaymentAttemptCharge(
                 attempt_id=attempt.id,
