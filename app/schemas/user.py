@@ -4,6 +4,9 @@ from pydantic import BaseModel, EmailStr, Field, ConfigDict
 from app.models.user import UserRole
 
 
+from pydantic import field_validator
+
+
 class UserBase(BaseModel):
     email: EmailStr
     full_name: str = Field(min_length=2, max_length=120)
@@ -25,6 +28,47 @@ class RegistrationEmailRequest(BaseModel):
 
 
 class VerifiedUserCreate(UserCreate):
+    dni_number: str
+    address: str = Field(min_length=1)
+    birth_date: date
+
+    @field_validator("full_name", "phone", "dni_number", "address", mode="before")
+    @classmethod
+    def normalize_registration_text(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("full_name")
+    @classmethod
+    def validate_registration_name(cls, value):
+        if len(value.split()) < 2:
+            raise ValueError("Ingresa nombre y apellido completos.")
+        return value
+
+    @field_validator("dni_number")
+    @classmethod
+    def validate_registration_dni(cls, value):
+        if len(value) not in (7, 8) or not value.isascii() or not value.isdigit():
+            raise ValueError("Ingresa un DNI de siete u ocho digitos.")
+        return value
+
+    @field_validator("birth_date", mode="before")
+    @classmethod
+    def validate_registration_birth(cls, value):
+        if type(value) is date:
+            parsed = value
+        elif isinstance(value, str):
+            import re
+            if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+                raise ValueError("Fecha de nacimiento invalida.")
+            parsed = date.fromisoformat(value)
+        else:
+            raise ValueError("Fecha de nacimiento obligatoria.")
+
+        if parsed > date.today():
+            raise ValueError("La fecha de nacimiento no puede ser futura.")
+
+        return parsed
+
     verification_code: str = Field(
         min_length=8,
         max_length=8,

@@ -28,6 +28,49 @@ REVIEWABLE_FIELDS = frozenset(
 INTERNAL_PHOTO_FIELD = "profile_photo_url"
 
 
+def _validate_required_profile_changes(changes):
+    """Validate explicitly changed identity fields without erasing legacy data."""
+    for field, value in changes.items():
+        valid = True
+
+        if field == "full_name":
+            valid = (
+                isinstance(value, str)
+                and len(value.strip().split()) >= 2
+                and len(value.strip()) <= 120
+            )
+        elif field == "phone":
+            valid = (
+                isinstance(value, str)
+                and 6 <= len(value.strip()) <= 30
+            )
+        elif field == "dni_number":
+            valid = (
+                isinstance(value, str)
+                and len(value.strip()) in (7, 8)
+                and value.strip().isascii()
+                and value.strip().isdigit()
+            )
+        elif field == "address":
+            valid = isinstance(value, str) and bool(value.strip())
+        elif field == "birth_date":
+            try:
+                parsed = date.fromisoformat(value)
+                valid = (
+                    isinstance(value, str)
+                    and parsed.isoformat() == value
+                    and parsed <= date.today()
+                )
+            except (TypeError, ValueError):
+                valid = False
+
+        if not valid:
+            raise HTTPException(
+                status_code=422,
+                detail="No se puede eliminar o invalidar un dato obligatorio del perfil.",
+            )
+
+
 def _json_value(value):
     """Convert supported profile values into JSON-compatible values."""
     if isinstance(value, (date, datetime)):
@@ -105,6 +148,9 @@ def request_profile_review(
     # No-op submissions must never suspend an account.
     if not proposed_values:
         return None
+
+    if user.role in (UserRole.OWNER, UserRole.WALKER):
+        _validate_required_profile_changes(proposed_values)
 
     if user.profile_review_status == "pending":
         raise HTTPException(

@@ -151,6 +151,58 @@ def _fill_user_data(out: WalkerVerificationOut, u: User | None) -> WalkerVerific
         out.user_emergency_contact = u.emergency_contact
     return out
 
+def _validate_identity_upload_profile(user, dni_number, address):
+    from datetime import date
+
+    if (
+        not user.is_active
+        or user.role != UserRole.WALKER
+    ):
+        raise HTTPException(403, "Prestador no habilitado.")
+
+    if user.profile_review_status != "clear":
+        raise HTTPException(
+            409,
+            "Espera la resolucion de tus datos personales antes de presentar identidad.",
+        )
+
+    if user.email_verified_at is None:
+        raise HTTPException(
+            409,
+            "Verifica tu correo antes de presentar identidad.",
+        )
+
+    dni = (user.dni_number or "").strip()
+    domicile = (user.address or "").strip()
+    name = (user.full_name or "").strip()
+    phone = (user.phone or "").strip()
+    birth = user.birth_date
+
+    if (
+        len(name.split()) < 2
+        or not 6 <= len(phone) <= 30
+        or len(dni) not in (7, 8)
+        or not dni.isascii()
+        or not dni.isdigit()
+        or not domicile
+        or type(birth) is not date
+        or birth > date.today()
+    ):
+        raise HTTPException(
+            422,
+            "Completa tus datos obligatorios desde Mi perfil.",
+        )
+
+    if (
+        (dni_number is not None and dni_number.strip() != dni)
+        or (address is not None and address.strip() != domicile)
+    ):
+        raise HTTPException(
+            409,
+            "Actualiza DNI y domicilio mediante la revision de perfil.",
+        )
+
+
 @router.post("/upload/identity", response_model=WalkerVerificationOut)
 def upload_identity(
     dni_front: UploadFile = File(...),
@@ -161,11 +213,20 @@ def upload_identity(
     current_user: User = Depends(require_role(UserRole.WALKER)),
     db: Session = Depends(get_db),
 ):
-    v = _get_or_create_verification(db, current_user.id)
-    if dni_number:
-        current_user.dni_number = dni_number
-    if address:
-        current_user.address = address
+    user_id = current_user.id
+    session_version = current_user.auth_session_version
+
+    locked_user = _lock_kyc_provider(db, user_id)
+
+    if locked_user.auth_session_version != session_version:
+        raise HTTPException(401, "Sesion no vigente.")
+
+    _validate_identity_upload_profile(
+        locked_user, dni_number, address
+    )
+
+    current_user = locked_user
+    v = _get_or_create_verification(db, user_id)
     uploaded_attempts = []
     commit_attempted = False
     try:
@@ -288,12 +349,33 @@ def get_my_verification(
     current_user: User = Depends(require_role(UserRole.WALKER)),
     db: Session = Depends(get_db),
 ):
-    v = db.query(WalkerVerification).filter(WalkerVerification.user_id == current_user.id).first()
+    from app.services.kyc_eligibility import (
+        provider_identity_ready,
+        is_provider_operationally_approved,
+    )
+
+    v = (
+        db.query(WalkerVerification)
+        .filter(WalkerVerification.user_id == current_user.id)
+        .order_by(WalkerVerification.id.desc())
+        .first()
+    )
+
+    identity_complete = provider_identity_ready(current_user)
+
     if not v:
-        return WalkerVerificationStatusOut(has_verification=False)
+        return WalkerVerificationStatusOut(
+            has_verification=False,
+            operationally_approved=False,
+            identity_requirements_complete=identity_complete,
+        )
 
     return WalkerVerificationStatusOut(
         has_verification=True,
+        operationally_approved=is_provider_operationally_approved(
+            current_user, v
+        ),
+        identity_requirements_complete=identity_complete,
         has_dni_front=bool(v.dni_front_url),
         has_dni_back=bool(v.dni_back_url),
         has_selfie=bool(v.selfie_url),

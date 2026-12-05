@@ -78,6 +78,8 @@ class WalkerVerificationOut(BaseModel):
     user_emergency_contact: str | None = None
 
 class WalkerVerificationStatusOut(BaseModel):
+    operationally_approved: bool = False
+    identity_requirements_complete: bool = False
     has_verification: bool
     has_dni_front: bool = False
     has_dni_back: bool = False

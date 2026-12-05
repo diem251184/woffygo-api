@@ -60,6 +60,8 @@ def find_nearby_walkers(
     Devuelve lista de dicts con la info del paseador y la distancia real
     en km calculada por PostGIS.
     """
+    from app.services.kyc_eligibility import provider_operational_sql
+
     origin = _make_point(latitude, longitude)
     radius_m = radius_km * 1000.0
 
@@ -86,6 +88,7 @@ def find_nearby_walkers(
         .where(WalkerProfile.is_online.is_(True))
         .where(User.is_active.is_(True))
         .where(User.role == UserRole.WALKER)
+        .where(provider_operational_sql())
         .where(WalkerProfile.current_location.is_not(None))
         .where(func.ST_DWithin(WalkerProfile.current_location, origin, radius_m))
         .order_by(distance_col.asc())

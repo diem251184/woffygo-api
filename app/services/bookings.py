@@ -737,7 +737,9 @@ def accept_booking(db: Session, provider: User, booking_id: int) -> Booking:
         .populate_existing()
         .first()
     )
-    if not is_kyc_operationally_approved(verification, provider.service_type):
+    from app.services.kyc_eligibility import is_provider_operationally_approved
+
+    if not is_provider_operationally_approved(provider, verification):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Tu cuenta debe estar verificada por un administrador para aceptar solicitudes",
@@ -1850,12 +1852,28 @@ def notify_nearby_providers_new_booking(db: Session, booking: Booking, pets: lis
             )
         required_service = "transport" if is_transport else "walk"
 
+        from app.services.kyc_eligibility import (
+            is_provider_operationally_approved,
+        )
+
+        eligible_users = (
+            db.query(User)
+            .filter(
+                User.id.in_(candidate_ids),
+                User.service_type == required_service,
+            )
+            .populate_existing()
+            .all()
+        )
+
+        eligible_by_id = {u.id: u for u in eligible_users}
+
         user_ids = [
             user_id
             for user_id in candidate_ids
-            if is_kyc_operationally_approved(
+            if is_provider_operationally_approved(
+                eligible_by_id.get(user_id),
                 verification_by_user.get(user_id),
-                required_service,
             )
         ]
 

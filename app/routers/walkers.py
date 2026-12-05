@@ -219,7 +219,9 @@ def toggle_online(
             .order_by(WalkerVerification.id.desc())
             .first()
         )
-        if not is_kyc_operationally_approved(verification, current_user.service_type):
+        from app.services.kyc_eligibility import is_provider_operationally_approved
+
+        if not is_provider_operationally_approved(current_user, verification):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Tu cuenta no está verificada por un administrador. Completá la verificación de identidad (KYC) para recibir paseos.",

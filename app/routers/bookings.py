@@ -522,7 +522,9 @@ def _eligible_available_bookings(
         .order_by(WalkerVerification.id.desc())
         .first()
     )
-    if not is_kyc_operationally_approved(verification, current_user.service_type):
+    from app.services.kyc_eligibility import is_provider_operationally_approved
+
+    if not is_provider_operationally_approved(current_user, verification):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Tu cuenta debe estar verificada para ver solicitudes disponibles",

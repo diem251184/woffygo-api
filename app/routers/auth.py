@@ -667,3 +667,86 @@ def _private_reset_redirect_response(value):
     response.headers["Cache-Control"] = "no-store"
     response.headers["Referrer-Policy"] = "no-referrer"
     return response
+
+
+# Regularizacion de cuentas historicas sin correo verificado.
+
+@router.post(
+    "/email-regularization/request",
+    dependencies=[
+        Depends(auth_rate_limit("login")),
+        Depends(auth_rate_limit("registration_code")),
+    ],
+)
+def request_email_regularization(
+    payload: dict,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from app.services import email_regularization
+    from fastapi.responses import JSONResponse
+
+    try:
+        result = email_regularization.request_code(
+            db, current_user, payload
+        )
+        return JSONResponse(
+            content=result,
+            headers={"Cache-Control": "no-store"},
+        )
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            503, "No se pudo completar la solicitud."
+        ) from None
+
+
+@router.post(
+    "/email-regularization/confirm",
+    dependencies=[Depends(auth_rate_limit("login"))],
+)
+def confirm_email_regularization(
+    payload: dict,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from app.services import email_regularization
+    from fastapi.responses import JSONResponse
+
+    try:
+        result = email_regularization.confirm_code(
+            db, current_user, payload
+        )
+        return JSONResponse(
+            content=result,
+            headers={"Cache-Control": "no-store"},
+        )
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            503, "No se pudo confirmar la regularizacion."
+        ) from None
+
+
+@router.get("/email-regularization/status")
+def email_regularization_status(
+    current_user: User = Depends(get_current_user),
+):
+    from fastapi.responses import JSONResponse
+
+    eligible = bool(
+        current_user.is_active
+        and current_user.role in (UserRole.OWNER, UserRole.WALKER)
+        and current_user.email_verified_at is None
+    )
+
+    return JSONResponse(
+        content={"eligible": eligible},
+        headers={"Cache-Control": "no-store"},
+    )

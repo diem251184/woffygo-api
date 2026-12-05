@@ -65,24 +65,9 @@ def lock_owner(db: Session, user_id: int) -> User:
 
 
 def missing_requirements(user):
-    missing = []
+    from app.services.kyc_eligibility import missing_identity_fields
 
-    if user.email_verified_at is None:
-        missing.append("email")
-
-    if len((user.full_name or "").split()) < 2:
-        missing.append("full_name")
-
-    if not (user.phone or "").strip():
-        missing.append("phone")
-
-    if not (user.dni_number or "").strip():
-        missing.append("dni_number")
-
-    if not (user.address or "").strip():
-        missing.append("address")
-
-    return missing
+    return missing_identity_fields(user)
 
 
 def identity_fingerprint(user):
