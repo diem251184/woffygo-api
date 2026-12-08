@@ -153,7 +153,7 @@ def _fill_user_data(out: WalkerVerificationOut, u: User | None) -> WalkerVerific
     return out
 
 def _validate_identity_upload_profile(user, dni_number, address):
-    from datetime import date
+    from app.core.residential_address import plausible_birth_date
 
     if (
         not user.is_active
@@ -186,8 +186,7 @@ def _validate_identity_upload_profile(user, dni_number, address):
         or not dni.isascii()
         or not dni.isdigit()
         or not domicile
-        or type(birth) is not date
-        or birth > date.today()
+        or not plausible_birth_date(birth)
     ):
         raise HTTPException(
             422,

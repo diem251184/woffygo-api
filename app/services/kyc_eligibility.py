@@ -2,10 +2,18 @@
 
 No altera verificaciones ni concede aprobaciones.
 """
+from app.core.residential_address import plausible_birth_date
 from app.models.walker_verification import (
     WalkerVerificationStatus,
     DocumentStatus,
 )
+
+
+def _birth_date_exclusive_cutoff(today):
+    try:
+        return today.replace(year=today.year - 121)
+    except ValueError:
+        return today.replace(year=today.year - 121, day=28)
 
 
 def is_kyc_operationally_approved(verification, service_type) -> bool:
@@ -68,10 +76,7 @@ def missing_identity_fields(user):
     if not (user.address or "").strip():
         missing.append("address")
 
-    if (
-        type(user.birth_date) is not date
-        or user.birth_date > date.today()
-    ):
+    if not plausible_birth_date(user.birth_date):
         missing.append("birth_date")
 
     return missing
@@ -174,6 +179,9 @@ def provider_operational_sql():
         .exists()
     )
 
+    today = date.today()
+    birth_cutoff = _birth_date_exclusive_cutoff(today)
+
     return and_(
         User.role == UserRole.WALKER,
         User.is_active.is_(True),
@@ -186,6 +194,7 @@ def provider_operational_sql():
         clean(User.dni_number).op("~")(r"^[0-9]{7,8}$"),
         present(User.address),
         User.birth_date.is_not(None),
-        User.birth_date <= date.today(),
+        User.birth_date > birth_cutoff,
+        User.birth_date <= today,
         approved,
     )
