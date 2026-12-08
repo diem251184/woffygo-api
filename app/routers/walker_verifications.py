@@ -1,3 +1,4 @@
+from app.services.push import notify_admin_review
 from datetime import datetime, timezone, date
 from fastapi import Form
 from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, UploadFile, status
@@ -240,6 +241,7 @@ def upload_identity(
         v.rejection_reason = None
         commit_attempted = True
         db.commit()
+        notify_admin_review(db, "provider_identity")
     except Exception as e:
         db.rollback()
         for attempt_id in (uploaded_attempts if not commit_attempted else ()):
@@ -282,6 +284,7 @@ def upload_license(
         v.rejection_reason = None
         commit_attempted = True
         db.commit()
+        notify_admin_review(db, "provider_license")
     except Exception as e:
         db.rollback()
         for attempt_id in (uploaded_attempts if not commit_attempted else ()):
@@ -330,6 +333,7 @@ def upload_vehicle(
         v.rejection_reason = None
         commit_attempted = True
         db.commit()
+        notify_admin_review(db, "provider_vehicle")
     except Exception as e:
         db.rollback()
         for attempt_id in (uploaded_attempts if not commit_attempted else ()):

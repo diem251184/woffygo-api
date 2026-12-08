@@ -1,3 +1,4 @@
+from app.services.push import notify_admin_review
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -225,13 +226,15 @@ def update_me(
             )
 
     try:
-        request_profile_review(
+        admin_review = request_profile_review(
             db,
             user_id=current_user.id,
             changes=changes,
         )
 
         db.commit()
+        if admin_review is not None:
+            notify_admin_review(db, "profile_review")
         db.refresh(current_user)
         return current_user
 

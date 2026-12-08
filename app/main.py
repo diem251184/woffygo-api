@@ -69,6 +69,9 @@ app.include_router(owner_verifications_admin.router)
 app.include_router(profile_reviews_user.router)
 app.include_router(profile_reviews_admin.router)
 
+from app.routers import georef
+app.include_router(georef.router)
+
 
 @app.get("/health", tags=["health"])
 @app.head("/health", include_in_schema=False)

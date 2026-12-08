@@ -4,6 +4,7 @@ Do not register this router before database migration and coordinated
 replacement of existing direct profile PATCH handlers.
 """
 
+from app.services.push import notify_admin_review
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
@@ -72,6 +73,7 @@ def submit_profile_review(
 
         review_id = review.id
         db.commit()
+        notify_admin_review(db, "profile_review")
 
         return {
             "changed": True,

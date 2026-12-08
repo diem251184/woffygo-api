@@ -211,3 +211,39 @@ def _handle_results(db: Session, bindings: list, results: list[dict]) -> None:
 
     if invalid:
         _deactivate_tokens(db, invalid)
+
+
+def notify_admin_review(db: Session, category: str) -> int:
+    """Best-effort notification after a successful business commit."""
+
+    messages = {
+        "owner_identity": "Nueva verificacion de propietario.",
+        "provider_identity": "Nueva verificacion de prestador.",
+        "provider_license": "Nueva licencia para revisar.",
+        "provider_vehicle": "Nueva documentacion vehicular.",
+        "profile_review": "Nueva solicitud de revision de datos personales.",
+    }
+
+    if category not in messages:
+        return 0
+
+    try:
+        bind = db.get_bind()
+
+        if hasattr(bind, "engine"):
+            bind = bind.engine
+
+        with Session(bind=bind) as notification_db:
+            return send_to_admins(
+                notification_db,
+                "Woofy Go - Revision pendiente",
+                messages[category] + " Consulta el centro de control.",
+                {"type": "admin_review_pending"},
+            )
+
+    except Exception as exc:
+        print(
+            "[push-admin] Envio no confirmado:",
+            type(exc).__name__,
+        )
+        return 0

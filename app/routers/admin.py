@@ -709,3 +709,108 @@ def delete_safety_report(
         print(f"[admin_log] Error logueando safety_delete: {_e}")
 
     return None
+
+
+@router.get("/pending-summary")
+def admin_pending_summary(
+    current_user: User = Depends(require_role(UserRole.ADMIN)),
+    db: Session = Depends(get_db),
+):
+    """Contadores administrativos sin datos personales ni escrituras."""
+
+    from fastapi.responses import JSONResponse
+    from sqlalchemy import or_
+    from app.models.owner_verification import OwnerVerification
+    from app.models.walker_verification import (
+        WalkerVerification,
+        WalkerVerificationStatus,
+    )
+    from app.models.user_profile_review import UserProfileReview
+    from app.models.booking import Booking, BookingStatus, ServiceType
+
+    if (
+        current_user.role != UserRole.ADMIN
+        or current_user.is_active is not True
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Acceso administrativo requerido.",
+        )
+
+    owners = (
+        db.query(OwnerVerification.id)
+        .join(User, User.id == OwnerVerification.user_id)
+        .filter(
+            User.role == UserRole.OWNER,
+            User.is_active.is_(True),
+            OwnerVerification.status == "pending",
+        )
+    )
+
+    providers = (
+        db.query(WalkerVerification.id)
+        .join(User, User.id == WalkerVerification.user_id)
+        .filter(
+            User.role == UserRole.WALKER,
+            User.is_active.is_(True),
+            WalkerVerification.status
+                == WalkerVerificationStatus.PENDING,
+        )
+    )
+
+    counts = {
+        "owners": owners.count(),
+
+        "walkers": providers.filter(
+            User.service_type == "walk"
+        ).count(),
+
+        "transport": providers.filter(
+            User.service_type == "transport"
+        ).count(),
+
+        "other_providers": providers.filter(
+            or_(
+                User.service_type.is_(None),
+                User.service_type.notin_(["walk", "transport"]),
+            )
+        ).count(),
+
+        "profile_reviews": db.query(
+            UserProfileReview.id
+        ).filter(
+            UserProfileReview.status == "pending"
+        ).count(),
+
+        "payment_disputes": db.query(
+            Payment.id
+        ).filter(
+            Payment.status == PaymentStatus.DISPUTED
+        ).count(),
+
+        "early_finishes": db.query(
+            Booking.id
+        ).filter(
+            Booking.service_type == ServiceType.WALK,
+            Booking.status == BookingStatus.COMPLETED,
+            Booking.walk_early_finish_reason.isnot(None),
+            or_(
+                Booking.walk_early_review_resolved_at.is_(None),
+                Booking.walk_early_review_resolution == "RELEASE_DENIED",
+            ),
+        ).count(),
+
+        "flagged_walks": db.query(
+            Walk.id
+        ).filter(
+            Walk.flagged_for_review.is_(True)
+        ).count(),
+    }
+
+    return JSONResponse(
+        {
+            "counts": counts,
+            "total": sum(counts.values()),
+        },
+        headers={"Cache-Control": "no-store"},
+    )

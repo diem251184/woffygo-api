@@ -1,5 +1,6 @@
 """Private owner identity verification."""
 
+from app.services.push import notify_admin_review
 import hashlib
 import hmac
 import json
@@ -395,6 +396,7 @@ def submit_identity(db, current_user, uploads):
 
         commit_attempted = True
         db.commit()
+        notify_admin_review(db, "owner_identity")
 
         return result
 
