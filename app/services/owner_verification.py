@@ -70,6 +70,9 @@ def missing_requirements(user):
     return missing_identity_fields(user)
 
 
+from app.core.residential_address import ADDRESS_FIELDS
+
+
 def identity_fingerprint(user):
     values = {}
 
@@ -80,6 +83,14 @@ def identity_fingerprint(user):
             value = value.isoformat()
 
         values[field] = value
+
+    structured_address = {
+        name: getattr(user, name, None)
+        for name in sorted(ADDRESS_FIELDS)
+    }
+
+    if any(value is not None for value in structured_address.values()):
+        values["structured_address"] = structured_address
 
     secret = settings.SECRET_KEY
 

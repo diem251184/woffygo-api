@@ -89,40 +89,51 @@ def calculate_quote(
     return price_total, fee, earnings
 
 
+def _validate_requested_pickup(payload: BookingCreate):
+    scheduled = payload.scheduled_pickup_at
+
+    if payload.service_type != ServiceType.TRANSPORT:
+        if scheduled is not None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="El horario programado corresponde a Woofy Traslados.",
+            )
+        return None
+
+    if scheduled is None:
+        # Un valor nulo explicito significa traslado inmediato.
+        # Un cliente que omite el campo no elige una modalidad.
+        if "scheduled_pickup_at" not in payload.model_fields_set:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Selecciona traslado inmediato o programado.",
+            )
+        return None
+
+    if scheduled.utcoffset() is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="El horario de retiro debe incluir zona horaria.",
+        )
+
+    scheduled = scheduled.astimezone(timezone.utc)
+
+    if scheduled <= _now():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="El horario de retiro debe ser futuro.",
+        )
+
+    return scheduled
+
+
 def create_booking(db: Session, owner: User, payload: BookingCreate) -> Booking:
     from app.services.owner_verification import ensure_owner_can_contract
     owner = ensure_owner_can_contract(db, owner)
     from app.services.profile_service_access import ensure_profile_services_enabled
     ensure_profile_services_enabled(owner)
-    scheduled_pickup = payload.scheduled_pickup_at
+    scheduled_pickup = _validate_requested_pickup(payload)
     estimated_transport_seconds = None
-
-    if payload.service_type == ServiceType.TRANSPORT:
-        if scheduled_pickup is None:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Indica la fecha y hora programadas de retiro.",
-            )
-
-        if scheduled_pickup.utcoffset() is None:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="El horario de retiro debe incluir zona horaria.",
-            )
-
-        scheduled_pickup = scheduled_pickup.astimezone(timezone.utc)
-
-        if scheduled_pickup <= _now():
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="El horario de retiro debe ser futuro.",
-            )
-    else:
-        if scheduled_pickup is not None:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="El horario programado corresponde a Woofy Traslados.",
-            )
 
     if len(payload.pet_ids) == 0 or len(payload.pet_ids) > MAX_PETS:
         raise HTTPException(
@@ -505,21 +516,36 @@ def transport_schedule_conflict(
             or booking.provider_id != provider_id
             or not isinstance(actual_start_at, datetime)
             or actual_start_at.utcoffset() is None
-            or booking.scheduled_pickup_at is None
-            or booking.scheduled_pickup_at.utcoffset() is None
-            or actual_start_at < booking.scheduled_pickup_at
+            or (
+                booking.scheduled_pickup_at is not None
+                and (
+                    booking.scheduled_pickup_at.utcoffset() is None
+                    or actual_start_at < booking.scheduled_pickup_at
+                )
+            )
         ):
             return ScheduleConflict.INVALID_DATA
 
+    current = _now()
+
+    immediate = (
+        booking.service_type == ServiceType.TRANSPORT
+        and booking.scheduled_pickup_at is None
+    )
+
+    # Instante interno de evaluacion, nunca un horario
+    # programado atribuido al propietario.
     candidate = as_scheduled(
         booking,
-        pickup_override=actual_start_at,
+        pickup_override=(
+            actual_start_at
+            if actual_start_at is not None
+            else current if immediate else None
+        ),
     )
 
     if candidate is None:
         return ScheduleConflict.INVALID_DATA
-
-    current = _now()
 
     active = (
         db.query(Booking)
@@ -541,6 +567,25 @@ def transport_schedule_conflict(
         item.status == BookingStatus.IN_PROGRESS
         for item in active
     )
+
+    # Un inmediato pendiente de inicio tiene duracion
+    # operativa incierta por aceptacion, pago y aproximacion.
+    # No comprometer otros servicios durante esa ventana.
+    if immediate:
+        if active:
+            return ScheduleConflict.ACTIVE_SERVICE
+
+        if actual_start_at is not None and actual_start_at > current:
+            return ScheduleConflict.INVALID_DATA
+
+        return ScheduleConflict.NONE
+
+    if any(
+        item.service_type == ServiceType.TRANSPORT
+        and item.scheduled_pickup_at is None
+        for item in active
+    ):
+        return ScheduleConflict.ACTIVE_SERVICE
 
     if actual_start_at is None:
 
@@ -1098,13 +1143,16 @@ def start_booking(db: Session, provider: User, booking_id: int) -> Booking:
     if booking.service_type == ServiceType.TRANSPORT:
         scheduled = booking.scheduled_pickup_at
 
-        if scheduled is None or scheduled.utcoffset() is None:
+        if scheduled is not None and scheduled.utcoffset() is None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="El traslado no tiene un horario de retiro valido.",
             )
 
-        if started_now < scheduled.astimezone(timezone.utc):
+        if (
+            scheduled is not None
+            and started_now < scheduled.astimezone(timezone.utc)
+        ):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Todavia no llego el horario programado de retiro.",

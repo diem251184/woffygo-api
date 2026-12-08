@@ -17,6 +17,13 @@ from app.services.profile_review import (
 )
 
 
+from app.core.residential_address import (
+    ADDRESS_FIELDS,
+    normalize_address,
+    plausible_birth_date,
+)
+
+
 def resolve_profile_review(
     db: Session,
     *,
@@ -97,6 +104,17 @@ def resolve_profile_review(
             detail="La solicitud cambió durante la revisión",
         )
 
+    if (
+        approve
+        and not user.is_active
+        and user.password_hash == "!"
+        and user.email == f"deleted_{user.id}@woffygo.local"
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No se pueden aprobar cambios de una cuenta eliminada",
+        )
+
     if review.status != "pending" or user.profile_review_status != "pending":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -154,6 +172,45 @@ def resolve_profile_review(
             )
 
     if approve:
+        if ADDRESS_FIELDS.intersection(proposed):
+            try:
+                fields, formatted = normalize_address({
+                    name: proposed.get(name, getattr(user, name))
+                    for name in ADDRESS_FIELDS
+                })
+            except ValueError:
+                raise HTTPException(
+                    409, "Domicilio pendiente invalido."
+                )
+
+            if proposed.get("address", user.address) != formatted:
+                raise HTTPException(
+                    409, "Domicilio pendiente inconsistente."
+                )
+
+        elif "address" in proposed and any(
+            getattr(user, name) is not None
+            for name in ADDRESS_FIELDS
+        ):
+            raise HTTPException(
+                409, "Se requiere revisar el domicilio estructurado."
+            )
+
+        if proposed.get("birth_date") is not None:
+            try:
+                candidate_birth = date.fromisoformat(
+                    proposed["birth_date"]
+                )
+            except (TypeError, ValueError):
+                raise HTTPException(
+                    409, "Fecha pendiente invalida."
+                )
+
+            if not plausible_birth_date(candidate_birth):
+                raise HTTPException(
+                    409, "Fecha pendiente fuera de rango."
+                )
+
         for field, value in proposed.items():
             if field == "birth_date" and value is not None:
                 if not isinstance(value, str):

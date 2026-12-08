@@ -17,6 +17,9 @@ def delete_account(db: Session, user: User) -> None:
     - Los pagos, walks y reviews historicas se mantienen (integridad referencial).
     - Email y datos personales se anonimizan.
     """
+    # Serialize account deletion with profile reviews.
+    db.refresh(user, with_for_update=True)
+
     active_walks = (
         db.query(Walk)
         .filter(
@@ -52,6 +55,16 @@ def delete_account(db: Session, user: User) -> None:
     user.full_name = "Usuario Eliminado"
     user.phone = "+0000000000"
     user.password_hash = "!"
+    user.address = None
+    user.address_street = None
+    user.address_number = None
+    user.address_floor = None
+    user.address_unit = None
+    user.address_neighborhood = None
+    user.address_locality = None
+    user.address_province = None
+    user.address_postal_code = None
+    user.address_country = None
     user.is_active = False
 
     db.commit()

@@ -14,12 +14,28 @@ from app.models.walker_profile import WalkerProfile
 from app.models.user_profile_review import UserProfileReview
 
 
+from app.core.residential_address import (
+    ADDRESS_FIELDS,
+    ADDRESS_LIMITS,
+    normalize_address,
+    plausible_birth_date,
+)
+
 REVIEWABLE_FIELDS = frozenset(
     {
         "full_name",
         "phone",
         "dni_number",
         "address",
+        "address_street",
+        "address_number",
+        "address_floor",
+        "address_unit",
+        "address_neighborhood",
+        "address_locality",
+        "address_province",
+        "address_postal_code",
+        "address_country",
         "birth_date",
         "emergency_contact",
     }
@@ -51,6 +67,14 @@ def _validate_required_profile_changes(changes):
                 and value.strip().isascii()
                 and value.strip().isdigit()
             )
+        elif field in ADDRESS_FIELDS:
+            valid = (
+                value is None
+                or (
+                    isinstance(value, str)
+                    and len(value) <= ADDRESS_LIMITS[field]
+                )
+            )
         elif field == "address":
             valid = isinstance(value, str) and bool(value.strip())
         elif field == "birth_date":
@@ -59,7 +83,7 @@ def _validate_required_profile_changes(changes):
                 valid = (
                     isinstance(value, str)
                     and parsed.isoformat() == value
-                    and parsed <= date.today()
+                    and plausible_birth_date(parsed)
                 )
             except (TypeError, ValueError):
                 valid = False
@@ -133,6 +157,28 @@ def request_profile_review(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Estado de revisión de perfil no reconocido",
+        )
+
+    changes = dict(changes)
+
+    if ADDRESS_FIELDS.intersection(changes):
+        try:
+            fields, formatted = normalize_address(changes)
+        except ValueError:
+            raise HTTPException(
+                422, "Domicilio estructurado invalido."
+            )
+
+        changes.update(fields)
+        changes["address"] = formatted
+
+    elif (
+        "address" in changes
+        and changes["address"] != user.address
+    ):
+        raise HTTPException(
+            422,
+            "Actualiza el domicilio mediante sus campos separados.",
         )
 
     previous_values = {}

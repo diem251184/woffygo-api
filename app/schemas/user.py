@@ -4,7 +4,11 @@ from pydantic import BaseModel, EmailStr, Field, ConfigDict
 from app.models.user import UserRole
 
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
+from app.core.residential_address import (
+    apply_address_model,
+    plausible_birth_date,
+)
 
 
 class UserBase(BaseModel):
@@ -29,8 +33,21 @@ class RegistrationEmailRequest(BaseModel):
 
 class VerifiedUserCreate(UserCreate):
     dni_number: str
-    address: str = Field(min_length=1)
+    address: str | None = None
+    address_street: str
+    address_number: str
+    address_floor: str | None = None
+    address_unit: str | None = None
+    address_neighborhood: str
+    address_locality: str
+    address_province: str
+    address_postal_code: str
+    address_country: str
     birth_date: date
+
+    @model_validator(mode="after")
+    def validate_registration_address(self):
+        return apply_address_model(self, required=True)
 
     @field_validator("full_name", "phone", "dni_number", "address", mode="before")
     @classmethod
@@ -64,8 +81,8 @@ class VerifiedUserCreate(UserCreate):
         else:
             raise ValueError("Fecha de nacimiento obligatoria.")
 
-        if parsed > date.today():
-            raise ValueError("La fecha de nacimiento no puede ser futura.")
+        if not plausible_birth_date(parsed):
+            raise ValueError("Fecha de nacimiento invalida o fuera de rango.")
 
         return parsed
 
@@ -87,8 +104,28 @@ class UserUpdate(BaseModel):
     phone: str | None = Field(default=None, min_length=6, max_length=30)
     dni_number: str | None = None
     address: str | None = None
+    address_street: str | None = None
+    address_number: str | None = None
+    address_floor: str | None = None
+    address_unit: str | None = None
+    address_neighborhood: str | None = None
+    address_locality: str | None = None
+    address_province: str | None = None
+    address_postal_code: str | None = None
+    address_country: str | None = None
     birth_date: date | None = None
     emergency_contact: str | None = None
+
+    @model_validator(mode="after")
+    def validate_profile_address(self):
+        return apply_address_model(self)
+
+    @field_validator("birth_date")
+    @classmethod
+    def validate_profile_birth_date(cls, value):
+        if value is not None and not plausible_birth_date(value):
+            raise ValueError("Fecha de nacimiento fuera de rango.")
+        return value
 
 
 class UserResponse(BaseModel):
@@ -103,6 +140,15 @@ class UserResponse(BaseModel):
     profile_photo_url: str | None = None
     dni_number: str | None = None
     address: str | None = None
+    address_street: str | None = None
+    address_number: str | None = None
+    address_floor: str | None = None
+    address_unit: str | None = None
+    address_neighborhood: str | None = None
+    address_locality: str | None = None
+    address_province: str | None = None
+    address_postal_code: str | None = None
+    address_country: str | None = None
     birth_date: date | None = None
     emergency_contact: str | None = None
     profile_review_status: str = "clear"
