@@ -1,8 +1,20 @@
 from datetime import datetime
 from decimal import Decimal
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 from app.models.booking import ServiceType, BookingStatus
 from app.schemas.pet import PetResponse
+
+
+
+MIN_WALK_DURATION_MINUTES = 60
+MAX_WALK_DURATION_MINUTES = 1440
+
+
+def validate_walk_duration(value: int) -> None:
+    if not MIN_WALK_DURATION_MINUTES <= value <= MAX_WALK_DURATION_MINUTES:
+        raise ValueError(
+            "La duracion del paseo debe estar entre 60 y 1440 minutos."
+        )
 
 
 class BookingCreate(BaseModel):
@@ -15,20 +27,56 @@ class BookingCreate(BaseModel):
     dropoff_latitude: float | None = Field(default=None, ge=-90, le=90, allow_inf_nan=False)
     dropoff_longitude: float | None = Field(default=None, ge=-180, le=180, allow_inf_nan=False)
     dropoff_address: str | None = None
-    duration_minutes: int = Field(default=30, ge=15, le=180)
+    duration_minutes: int = Field(
+        default=60,
+        ge=15,
+        le=MAX_WALK_DURATION_MINUTES,
+        description="Paseos: 60 a 1440 minutos. Traslados: 15 a 180 minutos."
+    )
     notes: str | None = None
     estimated_price: Decimal | None = None
+
+
+
+    @model_validator(mode="after")
+    def validate_service_duration(self):
+        if self.service_type == ServiceType.WALK:
+            validate_walk_duration(self.duration_minutes)
+
+        elif self.service_type == ServiceType.TRANSPORT:
+            if "duration_minutes" not in self.model_fields_set:
+                self.duration_minutes = 30
+
+            if not 15 <= self.duration_minutes <= 180:
+                raise ValueError(
+                    "Duracion de traslado fuera del rango existente."
+                )
+
+        return self
 
 
 class BookingQuoteRequest(BaseModel):
     service_type: ServiceType = ServiceType.WALK
     provider_id: int | None = None
-    duration_minutes: int = 30
+    duration_minutes: int = 60
     num_pets: int = Field(default=1, ge=1, le=3)
     origin_latitude: float | None = None
     origin_longitude: float | None = None
     destination_latitude: float | None = None
     destination_longitude: float | None = None
+
+
+
+    @model_validator(mode="after")
+    def validate_service_duration(self):
+        if self.service_type == ServiceType.WALK:
+            validate_walk_duration(self.duration_minutes)
+
+        elif self.service_type == ServiceType.TRANSPORT:
+            if "duration_minutes" not in self.model_fields_set:
+                self.duration_minutes = 30
+
+        return self
 
 
 class BookingQuoteResponse(BaseModel):
