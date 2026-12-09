@@ -1532,6 +1532,7 @@ def get_booking_locations(
     limit: int = Query(default=500, ge=1, le=1000),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    history_after_id: int | None = Query(default=None, ge=0),
 ):
     booking = get_booking_or_404(db, booking_id)
     if booking.owner_id != current_user.id and booking.provider_id != current_user.id and current_user.role != UserRole.ADMIN:
@@ -1570,6 +1571,21 @@ def get_booking_locations(
         .filter(WalkLocation.walk_id == booking_id)
         .order_by(WalkLocation.recorded_at.asc())
     )
+
+    history_mode = history_after_id is not None
+
+    if history_mode:
+        if booking.service_type != ServiceType.WALK:
+            raise HTTPException(
+                status_code=400,
+                detail="Historial paginado disponible para paseos",
+            )
+
+        query = (
+            query.order_by(None)
+            .filter(WalkLocation.id > history_after_id)
+            .order_by(WalkLocation.id.asc())
+        )
 
     from math import isfinite
 
@@ -1614,6 +1630,19 @@ def get_booking_locations(
             "speed_kmh": str(r.speed_kmh) if r.speed_kmh is not None else None,
             "recorded_at": r.recorded_at.isoformat() if r.recorded_at else "",
         })
+
+    if history_mode:
+        next_after_id = (
+            rows[-1].id
+            if rows
+            else history_after_id
+        )
+
+        return {
+            "items": results,
+            "next_after_id": next_after_id,
+            "has_more": len(rows) == limit,
+        }
 
     return results
 
