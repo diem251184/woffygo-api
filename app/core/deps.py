@@ -70,6 +70,13 @@ def get_current_user(
             detail="Sesion revocada. Inicia sesion nuevamente.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    if "sid" in payload:
+        from app.services.persistent_sessions import (
+            validate_access_session,
+        )
+
+        validate_access_session(db, payload, user)
+
     return user
 
 

@@ -146,7 +146,30 @@ def register(payload: VerifiedUserCreate, db: Session = Depends(get_db)) -> User
 
 @router.post("/login", dependencies=[Depends(auth_rate_limit("login"))], response_model=Token)
 def login(payload: UserLogin, db: Session = Depends(get_db)) -> Token:
-    user = db.query(User).filter(User.email == payload.email).first()
+    user = _authenticate_session_login(payload, db)
+
+    token = create_access_token(
+        user.id,
+        {
+            "role": user.role.value,
+            "session_version": user.auth_session_version,
+        },
+    )
+    return Token(access_token=token, user=user)
+
+def _authenticate_session_login(
+    payload: UserLogin,
+    db: Session,
+    lock: bool = False,
+) -> User:
+    query = db.query(User).filter(
+        User.email == payload.email
+    )
+
+    if lock:
+        query = query.populate_existing().with_for_update()
+
+    user = query.first()
     if user is None or not verify_password(payload.password, user.password_hash):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -157,15 +180,76 @@ def login(payload: UserLogin, db: Session = Depends(get_db)) -> Token:
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Usuario desactivado",
         )
+    return user
 
-    token = create_access_token(
-        user.id,
-        {
-            "role": user.role.value,
-            "session_version": user.auth_session_version,
-        },
+
+from fastapi import Response
+from app.schemas.persistent_session import (
+    PersistentSessionToken,
+    RefreshSessionRequest,
+    RevokeSessionRequest,
+)
+from app.services import persistent_sessions
+
+
+def _session_no_cache(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+
+
+@router.post(
+    "/session/login",
+    dependencies=[Depends(auth_rate_limit("login"))],
+    response_model=PersistentSessionToken,
+)
+def persistent_login(
+    payload: UserLogin,
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    _session_no_cache(response)
+
+    user = _authenticate_session_login(
+        payload, db, lock=True
     )
-    return Token(access_token=token, user=user)
+
+    return persistent_sessions.start_session(db, user)
+
+
+@router.post(
+    "/session/refresh",
+    dependencies=[Depends(auth_rate_limit("login"))],
+    response_model=PersistentSessionToken,
+)
+def refresh_session(
+    payload: RefreshSessionRequest,
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    _session_no_cache(response)
+
+    return persistent_sessions.rotate_session(
+        db,
+        payload.refresh_token,
+        payload.request_id,
+    )
+
+
+@router.post(
+    "/session/logout",
+    dependencies=[Depends(auth_rate_limit("login"))],
+)
+def revoke_persistent_session(
+    payload: RevokeSessionRequest,
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    _session_no_cache(response)
+
+    return persistent_sessions.revoke_session(
+        db, payload.refresh_token
+    )
+
 
 
 @router.get("/me", response_model=UserResponse)
