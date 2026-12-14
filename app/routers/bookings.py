@@ -1897,7 +1897,7 @@ def get_owner_transport_delivery_pin(
         )
 
     if (
-        booking.service_type != ServiceType.TRANSPORT
+        booking.service_type not in (ServiceType.TRANSPORT, ServiceType.WALK)
         or booking.status != BookingStatus.IN_PROGRESS
     ):
         raise HTTPException(
@@ -1972,7 +1972,7 @@ def renew_owner_transport_delivery_pin(
         )
 
     if (
-        booking.service_type != ServiceType.TRANSPORT
+        booking.service_type not in (ServiceType.TRANSPORT, ServiceType.WALK)
         or booking.status != BookingStatus.IN_PROGRESS
     ):
         raise HTTPException(

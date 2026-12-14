@@ -24,6 +24,7 @@ DELIVERY_PIN_LENGTH = 6
 DELIVERY_MAX_ATTEMPTS = 5
 DELIVERY_LOCK_MINUTES = 15
 DELIVERY_KEY_VERSION = 1
+WALK_DELIVERY_PIN_TTL_MINUTES = 15
 
 PIN_PATTERN = re.compile(r"[0-9]{6}", re.ASCII)
 HEX_PATTERN = re.compile(r"[0-9a-fA-F]{64}")
@@ -69,7 +70,7 @@ def _delivery_key(version: int) -> bytes:
 
 def _validate_booking(booking: Booking):
     if (
-        booking.service_type != ServiceType.TRANSPORT
+        booking.service_type not in (ServiceType.TRANSPORT, ServiceType.WALK)
         or booking.status != BookingStatus.IN_PROGRESS
         or booking.provider_id is None
         or booking.started_at is None
@@ -91,8 +92,14 @@ def _credential_context(
             detail="Credencial de entrega no disponible",
         )
 
+    service_scope = (
+        "transport"
+        if booking.service_type == ServiceType.TRANSPORT
+        else "walk"
+    )
+
     return (
-        f"woffygo:transport-delivery:v{version}:"
+        f"woffygo:{service_scope}-delivery:v{version}:"
         f"{booking.id}:{booking.owner_id}:"
         f"{booking.provider_id}:{nonce}"
     ).encode("ascii")
@@ -222,6 +229,16 @@ def get_or_create_owner_delivery_pin(
 
     _ensure_unused(credential)
 
+    if (
+        booking.service_type == ServiceType.WALK
+        and _now() >= credential.created_at
+        + timedelta(minutes=WALK_DELIVERY_PIN_TTL_MINUTES)
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="PIN vencido. El propietario debe renovarlo",
+        )
+
     key = _delivery_key(
         credential.key_version
     )
@@ -302,6 +319,16 @@ def verify_delivery_pin(
 
         credential.locked_until = None
         credential.failed_attempts = 0
+
+    if (
+        booking.service_type == ServiceType.WALK
+        and _now() >= credential.created_at
+        + timedelta(minutes=WALK_DELIVERY_PIN_TTL_MINUTES)
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="PIN vencido. El propietario debe renovarlo",
+        )
 
     key = _delivery_key(
         credential.key_version

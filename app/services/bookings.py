@@ -1484,6 +1484,34 @@ def finish_booking(
             walk_early_finish_note,
         )
 
+
+        if delivery_pin is None:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "WALK_DELIVERY_PIN_REQUIRED",
+                    "message": "Se requiere el PIN de entrega",
+                },
+            )
+
+        walk_credential = verify_delivery_pin(
+            db,
+            booking,
+            provider.id,
+            delivery_pin,
+        )
+
+        if walk_credential is None:
+            # Persist failed attempts only. No completion.
+            db.commit()
+            raise HTTPException(
+                status_code=403,
+                detail="PIN de entrega incorrecto",
+            )
+
+        # Atomic with the booking completion.
+        consume_delivery_pin(db, walk_credential)
+
         booking.walk_early_finish_reason = early_reason
         booking.walk_early_finish_note = early_note
 
@@ -1671,7 +1699,7 @@ def cancel_booking(
         BookingStatus.CANCELLED,
     )
 
-    if booking.service_type == ServiceType.TRANSPORT:
+    if booking.service_type in (ServiceType.TRANSPORT, ServiceType.WALK):
         invalidate_delivery_pin(
             db,
             booking.id,
