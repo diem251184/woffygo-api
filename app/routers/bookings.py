@@ -1430,6 +1430,234 @@ def update_status(
     return b
 
 
+# Historical recovery is exclusive to WALK.
+# Never use these samples for TRANSPORT arrival evidence.
+
+class WalkGpsRecoverySample(BaseModel):
+    timestamp: int = Field(
+        strict=True,
+        ge=1,
+        le=4102444800000,
+    )
+    latitude: float
+    longitude: float
+    accuracyMeters: float | None = None
+    speedKmh: float | None = None
+    mocked: bool | None = None
+
+
+class WalkGpsRecoveryRequest(BaseModel):
+    samples: list[WalkGpsRecoverySample] = Field(
+        min_length=1,
+        max_length=100,
+    )
+
+
+@router.post("/{booking_id}/locations/recover")
+def recover_walk_locations(
+    booking_id: int,
+    payload: WalkGpsRecoveryRequest,
+    current_user: User = Depends(
+        require_role(UserRole.WALKER)
+    ),
+    db: Session = Depends(get_db),
+):
+    from datetime import timedelta
+    from sqlalchemy import bindparam
+
+    samples = payload.samples
+
+    if not 1 <= len(samples) <= 100:
+        raise HTTPException(
+            status_code=422,
+            detail="GPS_INVALID_BATCH",
+        )
+
+    timestamps = [sample.timestamp for sample in samples]
+
+    if len(set(timestamps)) != len(timestamps):
+        raise HTTPException(
+            status_code=422,
+            detail="GPS_DUPLICATE_BATCH_TIMESTAMPS",
+        )
+
+    # Serialize all GPS writes for the same booking.
+    booking = (
+        db.query(Booking)
+        .filter(Booking.id == booking_id)
+        .populate_existing()
+        .with_for_update()
+        .one_or_none()
+    )
+
+    if booking is None:
+        raise HTTPException(
+            status_code=404,
+            detail="GPS_BOOKING_NOT_FOUND",
+        )
+
+    if booking.provider_id != current_user.id:
+        raise HTTPException(
+            status_code=403,
+            detail="GPS_PROVIDER_NOT_AUTHORIZED",
+        )
+
+    if booking.status != BookingStatus.IN_PROGRESS:
+        raise HTTPException(
+            status_code=400,
+            detail="GPS_BOOKING_NOT_ACTIVE",
+        )
+
+    if booking.service_type != ServiceType.WALK:
+        raise HTTPException(
+            status_code=409,
+            detail="GPS_RECOVERY_WALK_ONLY",
+        )
+
+    started = booking.started_at
+
+    if (
+        started is None
+        or started.tzinfo is None
+        or started.utcoffset() is None
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="GPS_START_NOT_CONFIRMED",
+        )
+
+    started = started.astimezone(timezone.utc)
+    received = datetime.now(timezone.utc)
+
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+    accepted = []
+    rejected = []
+    eligible = []
+
+    for sample in samples:
+        captured = epoch + timedelta(
+            milliseconds=sample.timestamp
+        )
+
+        invalid = (
+            sample.mocked is True
+            or captured < started
+            or (received - captured).total_seconds() > 86400
+            or (captured - received).total_seconds() > 5
+            or not math.isfinite(sample.latitude)
+            or not math.isfinite(sample.longitude)
+            or not -90 <= sample.latitude <= 90
+            or not -180 <= sample.longitude <= 180
+            or (
+                sample.accuracyMeters is not None
+                and (
+                    not math.isfinite(sample.accuracyMeters)
+                    or sample.accuracyMeters < 0
+                )
+            )
+            or (
+                sample.speedKmh is not None
+                and (
+                    not math.isfinite(sample.speedKmh)
+                    or sample.speedKmh < 0
+                )
+            )
+        )
+
+        if invalid:
+            rejected.append(sample.timestamp)
+            continue
+
+        eligible.append((sample, captured))
+
+    previous = {}
+
+    if eligible:
+        statement = text("""
+            SELECT
+                captured_at,
+                ST_X(CAST(location AS geometry)) AS longitude,
+                ST_Y(CAST(location AS geometry)) AS latitude
+            FROM walk_locations
+            WHERE walk_id = :booking_id
+              AND captured_at IN :capture_times
+            ORDER BY id ASC
+        """).bindparams(
+            bindparam(
+                "capture_times",
+                expanding=True,
+            )
+        )
+
+        rows = db.execute(
+            statement,
+            {
+                "booking_id": booking_id,
+                "capture_times": [
+                    captured
+                    for _, captured in eligible
+                ],
+            },
+        ).mappings().all()
+
+        for row in rows:
+            previous.setdefault(
+                row["captured_at"],
+                row,
+            )
+
+    inserts = []
+
+    for sample, captured in eligible:
+        existing = previous.get(captured)
+
+        if existing is not None:
+            if (
+                float(existing["latitude"]) ==
+                    float(sample.latitude)
+                and float(existing["longitude"]) ==
+                    float(sample.longitude)
+            ):
+                # A previous successful delivery is acknowledged.
+                accepted.append(sample.timestamp)
+            else:
+                # Never overwrite an existing capture.
+                rejected.append(sample.timestamp)
+
+            continue
+
+        inserts.append(
+            WalkLocation(
+                walk_id=booking_id,
+                location=WKTElement(
+                    f"POINT({sample.longitude} "
+                    f"{sample.latitude})",
+                    srid=4326,
+                ),
+                accuracy_meters=sample.accuracyMeters,
+                speed_kmh=sample.speedKmh,
+                captured_at=captured,
+                recorded_at=received,
+                is_mocked=sample.mocked,
+            )
+        )
+
+        accepted.append(sample.timestamp)
+
+    if inserts:
+        db.add_all(inserts)
+
+    # Do not acknowledge anything until the transaction succeeds.
+    db.commit()
+
+    return {
+        "status": "ok",
+        "accepted_timestamps": sorted(accepted),
+        "rejected_timestamps": sorted(rejected),
+    }
+
+
 @router.post("/{booking_id}/location", status_code=status.HTTP_201_CREATED)
 def add_location(
     booking_id: int,
@@ -1478,7 +1706,9 @@ def add_location(
                 detail="Fecha de captura GPS futura no valida",
             )
 
-    if booking.service_type == ServiceType.TRANSPORT:
+    if booking.service_type in (
+        ServiceType.WALK, ServiceType.TRANSPORT
+    ):
         if (
             not math.isfinite(payload.latitude)
             or not math.isfinite(payload.longitude)
@@ -1509,6 +1739,68 @@ def add_location(
                     status_code=422,
                     detail="Velocidad GPS no valida",
                 )
+
+
+    # WALK: retain real capture time and reject invalid history.
+    # TRANSPORT arrival timing remains unchanged.
+    if booking.service_type == ServiceType.WALK:
+        if captured_at is not None:
+            started_at = booking.started_at
+
+            if (
+                started_at is None
+                or started_at.tzinfo is None
+                or started_at.utcoffset() is None
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Inicio del paseo sin confirmar",
+                )
+
+            if captured_at < started_at.astimezone(timezone.utc):
+                raise HTTPException(
+                    status_code=422,
+                    detail="Captura anterior al inicio del paseo",
+                )
+
+            if (received_at - captured_at).total_seconds() > 86400:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Captura GPS fuera del plazo de recuperacion",
+                )
+
+            # The booking row is already locked with FOR UPDATE.
+            # Concurrent requests through this endpoint are serialized.
+            previous = db.execute(
+                text("""
+                    SELECT
+                        id,
+                        ST_X(CAST(location AS geometry)) AS longitude,
+                        ST_Y(CAST(location AS geometry)) AS latitude
+                    FROM walk_locations
+                    WHERE walk_id = :booking_id
+                      AND captured_at = :captured_at
+                    ORDER BY id ASC
+                    LIMIT 1
+                """),
+                {
+                    "booking_id": booking.id,
+                    "captured_at": captured_at,
+                },
+            ).mappings().first()
+
+            if previous is not None:
+                if (
+                    float(previous["latitude"]) != float(payload.latitude)
+                    or float(previous["longitude"]) != float(payload.longitude)
+                ):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Capturas GPS contradictorias",
+                    )
+
+                # Idempotent acknowledgement. Keep the original row.
+                return {"status": "ok"}
 
     loc = WalkLocation(
         walk_id=booking.id,
@@ -1551,6 +1843,7 @@ def get_booking_locations(
             WalkLocation.accuracy_meters,
             WalkLocation.speed_kmh,
             WalkLocation.recorded_at,
+            WalkLocation.captured_at,
         )
         .filter(WalkLocation.walk_id == booking_id)
         .order_by(
@@ -1567,12 +1860,27 @@ def get_booking_locations(
             WalkLocation.accuracy_meters,
             WalkLocation.speed_kmh,
             WalkLocation.recorded_at,
+            WalkLocation.captured_at,
         )
         .filter(WalkLocation.walk_id == booking_id)
         .order_by(WalkLocation.recorded_at.asc())
     )
 
     history_mode = history_after_id is not None
+
+    # History pages retain insertion IDs as their cursor.
+    # WALK route chronology uses the actual capture time.
+    if (
+        booking.service_type == ServiceType.WALK
+        and not history_mode
+    ):
+        query = query.order_by(None).order_by(
+            func.coalesce(
+                WalkLocation.captured_at,
+                WalkLocation.recorded_at,
+            ).asc(),
+            WalkLocation.id.asc(),
+        )
 
     if history_mode:
         if booking.service_type != ServiceType.WALK:
@@ -1621,7 +1929,7 @@ def get_booking_locations(
         except (TypeError, ValueError, IndexError, AttributeError):
             continue
 
-        results.append({
+        item = {
             "id": r.id,
             "walk_id": r.walk_id,
             "latitude": lat,
@@ -1629,7 +1937,44 @@ def get_booking_locations(
             "accuracy_meters": str(r.accuracy_meters) if r.accuracy_meters is not None else None,
             "speed_kmh": str(r.speed_kmh) if r.speed_kmh is not None else None,
             "recorded_at": r.recorded_at.isoformat() if r.recorded_at else "",
-        })
+        }
+
+        if booking.service_type == ServiceType.WALK:
+            captured = r.captured_at
+            received = r.recorded_at
+
+            if captured is not None:
+                if (
+                    captured.utcoffset() is None
+                    or received is None
+                    or received.utcoffset() is None
+                    or (captured - received).total_seconds() > 5
+                ):
+                    # Invalid capture time must not become fresh GPS.
+                    continue
+
+                started = booking.started_at
+
+                if (
+                    started is not None
+                    and started.utcoffset() is not None
+                    and captured < started
+                ):
+                    continue
+
+            item["captured_at"] = (
+                captured.isoformat()
+                if captured is not None
+                else None
+            )
+
+            item["received_at"] = item["recorded_at"]
+
+            # Compatibility with existing route and metrics consumers.
+            if captured is not None:
+                item["recorded_at"] = captured.isoformat()
+
+        results.append(item)
 
     if history_mode:
         next_after_id = (
