@@ -71,6 +71,10 @@ app.include_router(profile_reviews_admin.router)
 
 from app.routers import georef
 app.include_router(georef.router)
+from app.routers import transport_veterinary
+app.include_router(transport_veterinary.router)
+from app.routers import veterinary_partners
+app.include_router(veterinary_partners.router)
 
 
 @app.get("/health", tags=["health"])
