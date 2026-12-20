@@ -447,12 +447,22 @@ def advertisements(
                                 ), 4326
                             )::geography,
                             center_point.location,
-                            c.radius_km * 1000
+                            LEAST(c.radius_km, 15) * 1000
                         )
                 )
                 SELECT *
                 FROM candidates
                 WHERE position = 1
+                    AND distance_km <= 15
+                    AND (
+                        distance_km <= 10
+                        OR (
+                            SELECT COUNT(*)
+                            FROM candidates nearby
+                            WHERE nearby.position = 1
+                                AND nearby.distance_km <= 10
+                        ) < 2
+                    )
                 ORDER BY distance_km, id
                 LIMIT :limit
             """),
