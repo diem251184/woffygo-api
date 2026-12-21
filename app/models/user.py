@@ -10,6 +10,7 @@ class UserRole(str, enum.Enum):
     OWNER = "owner"
     WALKER = "walker"
     ADMIN = "admin"
+    VETERINARY = "veterinary"
 
 
 class User(Base):

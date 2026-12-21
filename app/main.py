@@ -75,6 +75,10 @@ from app.routers import transport_veterinary
 app.include_router(transport_veterinary.router)
 from app.routers import veterinary_partners
 app.include_router(veterinary_partners.router)
+from app.routers import veterinary_portal
+app.include_router(veterinary_portal.router)
+from app.routers import veterinary_accounts
+app.include_router(veterinary_accounts.router)
 
 
 @app.get("/health", tags=["health"])

@@ -45,3 +45,35 @@ class PaymentDisputeRequest(BaseModel):
 class PaymentResolveRequest(BaseModel):
     release_to_walker: bool
     resolution_note: str | None = Field(default=None, max_length=120)
+
+
+class ProviderFinanceTotals(BaseModel):
+    completed_paid_net: Decimal
+    today_completed_paid_net: Decimal
+    week_completed_paid_net: Decimal
+    month_completed_paid_net: Decimal
+    awaiting_receipt: Decimal
+    awaiting_settlement_review: Decimal
+    release_recorded: Decimal
+    test_no_release: Decimal
+
+
+class ProviderFinanceItem(BaseModel):
+    booking_id: int
+    service_type: str
+    financial_origin: str
+    state: str
+    net_amount: Decimal | None = None
+    finished_at: datetime | None = None
+
+
+class ProviderFinanceResponse(BaseModel):
+    currency: str
+    as_of: datetime
+    real: ProviderFinanceTotals
+    test: ProviderFinanceTotals
+    review_count: int
+    history_total: int
+    history_offset: int
+    history_limit: int
+    history: list[ProviderFinanceItem]

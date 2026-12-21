@@ -260,7 +260,7 @@ def admin_partners(
             {"after_id": after_id, "limit": limit},
         ).mappings().all()
 
-        return [dict(row) for row in rows]
+        return [review_projection(row) for row in rows]
 
     except SQLAlchemyError:
         raise HTTPException(503, "Consulta no disponible") from None
@@ -273,13 +273,7 @@ def create_partner(
     db: Session = Depends(get_db),
 ):
     ensure_role(user, UserRole.ADMIN)
-
-    return save_record(
-        db,
-        "veterinary_partners",
-        partner_values(payload),
-        user.id,
-    )
+    raise HTTPException(403, "El contenido debe ser gestionado por la veterinaria")
 
 
 @router.put("/admin/partners/{partner_id}")
@@ -290,14 +284,7 @@ def update_partner(
     db: Session = Depends(get_db),
 ):
     ensure_role(user, UserRole.ADMIN)
-
-    return save_record(
-        db,
-        "veterinary_partners",
-        partner_values(payload),
-        user.id,
-        partner_id,
-    )
+    raise HTTPException(403, "El contenido debe ser gestionado por la veterinaria")
 
 
 @router.get("/admin/campaigns")
@@ -321,7 +308,7 @@ def admin_campaigns(
             {"after_id": after_id, "limit": limit},
         ).mappings().all()
 
-        return [dict(row) for row in rows]
+        return [review_projection(row) for row in rows]
 
     except SQLAlchemyError:
         raise HTTPException(503, "Consulta no disponible") from None
@@ -334,16 +321,7 @@ def create_campaign(
     db: Session = Depends(get_db),
 ):
     ensure_role(user, UserRole.ADMIN)
-
-    values = campaign_values(payload)
-    ensure_campaign_partner(db, payload)
-
-    return save_record(
-        db,
-        "veterinary_campaigns",
-        values,
-        user.id,
-    )
+    raise HTTPException(403, "El contenido debe ser gestionado por la veterinaria")
 
 
 @router.put("/admin/campaigns/{campaign_id}")
@@ -354,17 +332,7 @@ def update_campaign(
     db: Session = Depends(get_db),
 ):
     ensure_role(user, UserRole.ADMIN)
-
-    values = campaign_values(payload)
-    ensure_campaign_partner(db, payload)
-
-    return save_record(
-        db,
-        "veterinary_campaigns",
-        values,
-        user.id,
-        campaign_id,
-    )
+    raise HTTPException(403, "El contenido debe ser gestionado por la veterinaria")
 
 
 @router.post("/advertisements")
@@ -649,25 +617,304 @@ def admin_upload_veterinary_media(
     photo: UploadFile = File(...),
     user: User = Depends(admin_dependency),
 ):
-    content_type = (photo.content_type or "").lower().split(";")[0].strip()
-
-    if content_type not in ("image/jpeg", "image/png", "image/webp"):
-        raise HTTPException(415, "Formato de imagen no admitido")
-
     try:
-        data = photo.file.read(MAX_BYTES + 1)
-
-        if len(data) > MAX_BYTES:
-            raise HTTPException(413, "La imagen supera los 5 MB")
-
-        url = upload_veterinary_image(data, content_type, kind)
-        return {"url": url}
-
-    except HTTPException:
-        raise
-    except VeterinaryMediaError:
-        raise HTTPException(422, "La imagen no cumple los requisitos")
-    except Exception:
-        raise HTTPException(502, "No se pudo almacenar la imagen")
+        ensure_role(user, UserRole.ADMIN)
+        raise HTTPException(403, "La imagen debe ser gestionada por la veterinaria")
     finally:
         photo.file.close()
+
+
+# CL145: moderacion exclusiva, sin escritura de contenido comercial.
+from hashlib import sha256 as _review_sha256
+from json import dumps as _review_json
+from datetime import timezone as _review_timezone
+from pydantic import ConfigDict, StrictBool
+
+
+class PartnerReviewInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: str = Field(
+        min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$"
+    )
+    location_verified: StrictBool
+    whatsapp_verified: StrictBool
+    advertising_authorized: StrictBool
+    enabled: StrictBool
+
+
+class CampaignReviewInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: str = Field(
+        min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$"
+    )
+    expected_partner_revision: str = Field(
+        min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$"
+    )
+    enabled: StrictBool
+
+
+def review_revision(row):
+    encoded = _review_json(
+        dict(row),
+        sort_keys=True,
+        ensure_ascii=True,
+        separators=(",", ":"),
+        default=str,
+    ).encode("utf-8")
+
+    return _review_sha256(encoded).hexdigest()
+
+
+def review_projection(row):
+    result = dict(row)
+    result["review_revision"] = review_revision(row)
+    return result
+
+
+def review_row(db, table, record_id, lock=False):
+    if table not in ("veterinary_partners", "veterinary_campaigns"):
+        raise RuntimeError("Invalid review table")
+
+    suffix = " FOR UPDATE" if lock else ""
+
+    row = db.execute(
+        text("SELECT * FROM " + table + " WHERE id = :id" + suffix),
+        {"id": record_id},
+    ).mappings().one_or_none()
+
+    if row is None:
+        raise HTTPException(404, "Registro no encontrado")
+
+    return dict(row)
+
+
+def require_revision(row, expected_revision):
+    if review_revision(row) != expected_revision:
+        raise HTTPException(
+            409,
+            "El contenido cambio. Actualiza la revision antes de confirmar.",
+        )
+
+
+@router.patch("/admin/partners/{partner_id}/review")
+def admin_review_partner(
+    partner_id: int,
+    payload: PartnerReviewInput,
+    user: User = Depends(admin_dependency),
+    db: Session = Depends(get_db),
+):
+    ensure_role(user, UserRole.ADMIN)
+
+    try:
+        row = review_row(
+            db, "veterinary_partners", partner_id, lock=True
+        )
+
+        require_revision(row, payload.expected_revision)
+
+        flags = {
+            "location_verified": payload.location_verified,
+            "whatsapp_verified": payload.whatsapp_verified,
+            "advertising_authorized": payload.advertising_authorized,
+            "enabled": payload.enabled,
+        }
+
+        # Al habilitar o acreditar una verificacion nueva, se reutilizan
+        # los validadores comerciales existentes.
+        # Una suspension no depende de validar nuevamente contenido viejo.
+        new_verification = any(
+            flags[key] and not row[key]
+            for key in (
+                "location_verified",
+                "whatsapp_verified",
+                "advertising_authorized",
+            )
+        )
+
+        if payload.enabled or new_verification:
+            partner_values(
+                PartnerInput(
+                    name=row["name"],
+                    description=row["description"],
+                    address=row["address"],
+                    latitude=row["latitude"],
+                    longitude=row["longitude"],
+                    whatsapp_number=row["whatsapp_number"],
+                    logo_url=row["logo_url"],
+                    image_url=row["image_url"],
+                    **flags,
+                )
+            )
+
+        if all(row[key] == value for key, value in flags.items()):
+            result = review_projection(row)
+            db.commit()
+            return result
+
+        updated = db.execute(
+            text("""
+                UPDATE veterinary_partners
+                SET location_verified = :location_verified,
+                    whatsapp_verified = :whatsapp_verified,
+                    advertising_authorized = :advertising_authorized,
+                    enabled = :enabled,
+                    updated_by = :actor,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = :id
+                RETURNING *
+            """),
+            {**flags, "actor": user.id, "id": partner_id},
+        ).mappings().one_or_none()
+
+        if updated is None:
+            raise HTTPException(404, "Veterinaria no encontrada")
+
+        result = review_projection(updated)
+        db.commit()
+        return result
+
+    except HTTPException:
+        db.rollback()
+        raise
+
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(503, "Revision no disponible") from None
+
+    except Exception:
+        db.rollback()
+        raise
+
+
+@router.get("/admin/campaigns/{campaign_id}/review")
+def admin_campaign_review_detail(
+    campaign_id: int,
+    user: User = Depends(admin_dependency),
+    db: Session = Depends(get_db),
+):
+    ensure_role(user, UserRole.ADMIN)
+
+    try:
+        campaign = review_row(
+            db, "veterinary_campaigns", campaign_id
+        )
+        partner = review_row(
+            db, "veterinary_partners", campaign["partner_id"]
+        )
+
+        return {
+            "campaign": review_projection(campaign),
+            "partner": review_projection(partner),
+        }
+
+    except HTTPException:
+        db.rollback()
+        raise
+
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(503, "Revision no disponible") from None
+
+
+@router.patch("/admin/campaigns/{campaign_id}/review")
+def admin_review_campaign(
+    campaign_id: int,
+    payload: CampaignReviewInput,
+    user: User = Depends(admin_dependency),
+    db: Session = Depends(get_db),
+):
+    ensure_role(user, UserRole.ADMIN)
+
+    try:
+        reference = review_row(
+            db, "veterinary_campaigns", campaign_id
+        )
+
+        partner_id = reference["partner_id"]
+
+        # Orden de bloqueo: veterinaria, luego campana.
+        partner = review_row(
+            db, "veterinary_partners", partner_id, lock=True
+        )
+
+        campaign = review_row(
+            db, "veterinary_campaigns", campaign_id, lock=True
+        )
+
+        if campaign["partner_id"] != partner_id:
+            raise HTTPException(409, "La vinculacion de la campana cambio")
+
+        require_revision(partner, payload.expected_partner_revision)
+        require_revision(campaign, payload.expected_revision)
+
+        if payload.enabled:
+            if not (
+                partner["enabled"]
+                and partner["location_verified"]
+                and partner["whatsapp_verified"]
+                and partner["advertising_authorized"]
+                and partner["whatsapp_number"]
+            ):
+                raise HTTPException(409, "La veterinaria debe estar habilitada")
+
+            campaign_values(
+                CampaignInput(
+                    partner_id=partner_id,
+                    title=campaign["title"],
+                    promotional_text=campaign["promotional_text"],
+                    starts_at=campaign["starts_at"],
+                    ends_at=campaign["ends_at"],
+                    radius_km=campaign["radius_km"],
+                    enabled=True,
+                )
+            )
+
+            if not 1 <= campaign["radius_km"] <= 15:
+                raise HTTPException(422, "Radio comercial no permitido")
+
+            if campaign["ends_at"] <= datetime.now(_review_timezone.utc):
+                raise HTTPException(409, "La campana ya vencio")
+
+        if campaign["enabled"] == payload.enabled:
+            result = review_projection(campaign)
+            db.commit()
+            return result
+
+        updated = db.execute(
+            text("""
+                UPDATE veterinary_campaigns
+                SET enabled = :enabled,
+                    updated_by = :actor,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = :id
+                  AND partner_id = :partner_id
+                RETURNING *
+            """),
+            {
+                "enabled": payload.enabled,
+                "actor": user.id,
+                "id": campaign_id,
+                "partner_id": partner_id,
+            },
+        ).mappings().one_or_none()
+
+        if updated is None:
+            raise HTTPException(404, "Campana no encontrada")
+
+        result = review_projection(updated)
+        db.commit()
+        return result
+
+    except HTTPException:
+        db.rollback()
+        raise
+
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(503, "Revision no disponible") from None
+
+    except Exception:
+        db.rollback()
+        raise

@@ -9,6 +9,7 @@ from app.core.config import settings
 from app.core.auth_rate_limit import auth_rate_limit
 from app.core.database import get_db
 from app.core.deps import get_current_user
+from app.core.deps import get_identity_user
 from app.core.security import (
     create_access_token,
     generate_reset_token,
@@ -106,7 +107,7 @@ def register(payload: VerifiedUserCreate, db: Session = Depends(get_db)) -> User
             detail="Ya existe un usuario con ese email",
         )
 
-    if payload.role == UserRole.ADMIN:
+    if payload.role not in (UserRole.OWNER, UserRole.WALKER):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="No se puede registrar un administrador publicamente",
@@ -253,7 +254,7 @@ def revoke_persistent_session(
 
 
 @router.get("/me", response_model=UserResponse)
-def me(current_user: User = Depends(get_current_user)) -> User:
+def me(current_user: User = Depends(get_identity_user)) -> User:
     return current_user
 
 

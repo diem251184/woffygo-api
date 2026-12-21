@@ -19,7 +19,7 @@ def _session_version_matches(payload: dict, current_version: int) -> bool:
     return type(version) is int and version >= 0 and version == current_version
 
 
-def get_current_user(
+def _get_authenticated_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     db: Session = Depends(get_db),
 ) -> User:
@@ -78,6 +78,45 @@ def get_current_user(
         validate_access_session(db, payload, user)
 
     return user
+
+
+
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+) -> User:
+    user = _get_authenticated_user(credentials, db)
+
+    if user.role == UserRole.VETERINARY:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acceso exclusivo al portal veterinario",
+        )
+
+    return user
+
+
+def get_veterinary_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+) -> User:
+    user = _get_authenticated_user(credentials, db)
+
+    if user.role != UserRole.VETERINARY:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Acceso reservado a veterinarias",
+        )
+
+    return user
+
+
+
+def get_identity_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+) -> User:
+    return _get_authenticated_user(credentials, db)
 
 
 def require_role(*allowed: UserRole):

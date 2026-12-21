@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -11,6 +11,7 @@ from app.schemas.payment import (
     PaymentResolveRequest,
     PaymentAdminResponse,
     PaymentResponse,
+    ProviderFinanceResponse,
 )
 from app.services.escrow import (
     confirm_delivery,
@@ -120,6 +121,41 @@ def get_payment_statuses(
         )
 
     return result
+
+
+@router.get("/provider/earnings", response_model=ProviderFinanceResponse)
+def get_provider_earnings(
+    response: Response,
+    offset: int = Query(0, ge=0, le=100000),
+    limit: int = Query(50, ge=1, le=100),
+    current_user: User = Depends(require_role(UserRole.WALKER)),
+    db: Session = Depends(get_db),
+):
+    """Provider's own verified financial history; strictly read-only."""
+    from datetime import datetime, timezone
+    from sqlalchemy import text
+    from app.services.provider_finance import (
+        PROVIDER_FINANCE_SQL,
+        summarize_provider_finance,
+    )
+
+    response.headers["Cache-Control"] = "no-store, private"
+
+    result = db.execute(
+        text(PROVIDER_FINANCE_SQL),
+        {"provider_id": current_user.id},
+    ).mappings()
+
+    try:
+        return summarize_provider_finance(
+            result.yield_per(250),
+            current_user.id,
+            datetime.now(timezone.utc),
+            offset,
+            limit,
+        )
+    finally:
+        result.close()
 
 
 @router.get("/{booking_id}", response_model=PaymentResponse)
