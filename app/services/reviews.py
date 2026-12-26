@@ -1,124 +1,292 @@
-"""Servicio de reviews con recalculo automatico de rating_avg."""
-from decimal import Decimal
 
-from fastapi import HTTPException, status
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from fastapi import HTTPException
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models.review import Review
-from app.models.user import User, UserRole
-from app.models.walk import Walk, WalkStatus
-from app.models.walker_profile import WalkerProfile
+from app.models.booking import Booking
+from app.models.user import User
+from app.models.review import (
+    Review,
+    OwnerReview,
+    provider_review_visible,
+    owner_review_visible,
+)
+from app.models.transport_delivery_credential import TransportDeliveryCredential
 from app.schemas.review import ReviewCreate
+from app.services.peer_review_policy import (
+    enum_value,
+    participant_direction,
+    deadline_for_receipt,
+    can_submit,
+)
 
 
-def _recalculate_walker_rating(db: Session, walker_id: int) -> None:
-    """Recalcula rating_avg del WalkerProfile a partir de las reviews."""
-    profile = (
-        db.query(WalkerProfile).filter(WalkerProfile.user_id == walker_id).first()
+def _booking(db, walk_id, lock=False):
+    query = db.query(Booking).filter(Booking.id == walk_id)
+
+    if lock:
+        query = query.with_for_update().populate_existing()
+
+    booking = query.one_or_none()
+
+    if booking is None:
+        raise HTTPException(404, "Servicio no encontrado")
+
+    return booking
+
+
+def _direction(booking, user):
+    direction = participant_direction(
+        user.role,
+        user.id,
+        booking.owner_id,
+        booking.provider_id,
     )
-    if profile is None:
-        return
 
-    avg = (
-        db.query(func.avg(Review.rating))
-        .filter(Review.walker_id == walker_id)
-        .scalar()
-    )
+    if direction is None:
+        raise HTTPException(403, "No sos participante autorizado del servicio")
 
-    if avg is None:
-        profile.rating_avg = Decimal("0.00")
-    else:
-        profile.rating_avg = Decimal(str(round(float(avg), 2)))
-
-    db.commit()
+    return direction
 
 
-def create_review(
-    db: Session,
-    walk_id: int,
-    owner: User,
-    payload: ReviewCreate,
-) -> Review:
-    walk = db.get(Walk, walk_id)
-    if walk is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Paseo no encontrado",
+def _deadline(db, booking, now):
+    values = {
+        "service_type": booking.service_type,
+        "status": booking.status,
+        "finished_at": booking.finished_at,
+        "now": now,
+        "walk_owner_received_at": booking.walk_owner_received_at,
+    }
+
+    if (
+        enum_value(booking.service_type) == "TRANSPORT"
+        and enum_value(booking.status) == "COMPLETED"
+    ):
+        credentials = (
+            db.query(TransportDeliveryCredential)
+            .filter(
+                TransportDeliveryCredential.booking_id == booking.id,
+                TransportDeliveryCredential.owner_received_at.isnot(None),
+                TransportDeliveryCredential.invalidated_at.is_(None),
+            )
+            .limit(2)
+            .all()
         )
 
-    if walk.owner_id != owner.id:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Solo el duenio del paseo puede dejar una review",
+        if len(credentials) != 1:
+            return None
+
+        credential = credentials[0]
+
+        values.update(
+            transport_owner_received_at=credential.owner_received_at,
+            transport_used_at=credential.used_at,
+            transport_invalidated_at=credential.invalidated_at,
         )
 
-    if walk.status != WalkStatus.COMPLETED:
+    return deadline_for_receipt(**values)
+
+
+def _own_review(db, table, booking):
+    return db.query(table).filter(
+        table.walk_id == booking.id,
+        table.owner_id == booking.owner_id,
+        table.walker_id == booking.provider_id,
+    ).one_or_none()
+
+
+def _submit(db, walk_id, user, payload, required_direction):
+    booking = _booking(db, walk_id, lock=True)
+    direction = _direction(booking, user)
+
+    if direction != required_direction:
+        raise HTTPException(403, "Direccion de calificacion no autorizada")
+
+    table = Review if direction == "OWNER_TO_PROVIDER" else OwnerReview
+
+    if db.query(table).filter(table.walk_id == booking.id).first() is not None:
+        raise HTTPException(409, "Ya calificaste este servicio")
+
+    now = datetime.now(timezone.utc)
+    deadline = _deadline(db, booking, now)
+
+    if not can_submit(deadline, now):
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Solo se pueden calificar paseos completados. Estado actual: {walk.status.value}",
+            409,
+            "El servicio no tiene recepcion habilitada o el plazo vencio",
         )
 
-    target_walker_id = getattr(walk, "walker_id", getattr(walk, "provider_id", None))
-    if target_walker_id is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="El paseo no tiene paseador/proveedor asignado",
-        )
+    if type(payload.rating) is not int or not 1 <= payload.rating <= 5:
+        raise HTTPException(422, "La calificacion debe ser de 1 a 5")
 
-    existing = db.query(Review).filter(Review.walk_id == walk_id).first()
-    if existing is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Ya calificaste este paseo",
-        )
+    comment = payload.comment
 
-    review = Review(
-        walk_id=walk_id,
-        owner_id=owner.id,
-        walker_id=target_walker_id,
+    if comment is not None:
+        if not isinstance(comment, str) or len(comment) > 500:
+            raise HTTPException(422, "Comentario invalido")
+        comment = comment.strip() or None
+
+    review = table(
+        walk_id=booking.id,
+        owner_id=booking.owner_id,
+        walker_id=booking.provider_id,
         rating=payload.rating,
-        comment=payload.comment,
+        comment=comment,
+        publish_after=deadline,
     )
-    db.add(review)
-    db.commit()
-    db.refresh(review)
 
-    _recalculate_walker_rating(db, target_walker_id)
+    try:
+        db.add(review)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+
+        if db.query(table).filter(table.walk_id == walk_id).first() is not None:
+            raise HTTPException(409, "Ya calificaste este servicio") from None
+
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+    db.refresh(review)
     return review
 
 
-def get_review_by_walk(db: Session, walk_id: int, user: User) -> Review | None:
-    walk = db.get(Walk, walk_id)
-    if walk is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Paseo no encontrado",
-        )
-
-    is_owner = walk.owner_id == user.id
-    is_walker = getattr(walk, "walker_id", getattr(walk, "provider_id", None)) == user.id
-    is_admin = user.role == UserRole.ADMIN
-
-    if not (is_owner or is_walker or is_admin):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No tenes acceso a las reviews de este paseo",
-        )
-
-    return db.query(Review).filter(Review.walk_id == walk_id).first()
+def create_review(db: Session, walk_id: int, owner: User, payload: ReviewCreate):
+    return _submit(db, walk_id, owner, payload, "OWNER_TO_PROVIDER")
 
 
-def list_walker_reviews(
-    db: Session,
-    walker_id: int,
-    limit: int = 50,
-) -> list[Review]:
+def create_owner_review(db: Session, walk_id: int, provider: User, payload: ReviewCreate):
+    return _submit(db, walk_id, provider, payload, "PROVIDER_TO_OWNER")
+
+
+def get_review_by_walk(db: Session, walk_id: int, user: User):
+    booking = _booking(db, walk_id)
+
+    query = db.query(Review).filter(
+        Review.walk_id == booking.id,
+        Review.owner_id == booking.owner_id,
+        Review.walker_id == booking.provider_id,
+    )
+
+    if enum_value(user.role) == "admin":
+        return query.one_or_none()
+
+    direction = _direction(booking, user)
+
+    if direction == "OWNER_TO_PROVIDER":
+        return query.one_or_none()
+
+    return query.filter(provider_review_visible()).one_or_none()
+
+
+def list_walker_reviews(db: Session, walker_id: int, limit: int = 50):
     return (
         db.query(Review)
-        .filter(Review.walker_id == walker_id)
-        .order_by(Review.created_at.desc())
+        .filter(
+            Review.walker_id == walker_id,
+            provider_review_visible(),
+        )
+        .order_by(Review.created_at.desc(), Review.id.desc())
         .limit(limit)
         .all()
     )
 
+
+def get_peer_review_status(db: Session, walk_id: int, user: User):
+    booking = _booking(db, walk_id)
+    direction = _direction(booking, user)
+
+    if direction == "OWNER_TO_PROVIDER":
+        own_table = Review
+        other_table = OwnerReview
+        visible = owner_review_visible()
+    else:
+        own_table = OwnerReview
+        other_table = Review
+        visible = provider_review_visible()
+
+    own = _own_review(db, own_table, booking)
+
+    received = db.query(other_table).filter(
+        other_table.walk_id == booking.id,
+        other_table.owner_id == booking.owner_id,
+        other_table.walker_id == booking.provider_id,
+        visible,
+    ).one_or_none()
+
+    now = datetime.now(timezone.utc)
+    deadline = _deadline(db, booking, now)
+    allowed = own is None and can_submit(deadline, now)
+
+    if own is not None:
+        reason = "ALREADY_REVIEWED"
+    elif allowed:
+        reason = "AVAILABLE"
+    elif deadline is not None:
+        reason = "WINDOW_EXPIRED"
+    else:
+        reason = "NOT_ELIGIBLE"
+
+    return {
+        "my_review": own,
+        "received_review": received,
+        "can_review": allowed,
+        "deadline": deadline,
+        "reason": reason,
+    }
+
+
+def get_owner_reputation(db: Session, owner_id: int):
+    average, count = db.query(
+        func.avg(OwnerReview.rating),
+        func.count(OwnerReview.id),
+    ).filter(
+        OwnerReview.owner_id == owner_id,
+        owner_review_visible(),
+    ).one()
+
+    return {
+        "rating_avg": round(float(average), 2) if average is not None else None,
+        "rating_count": int(count),
+    }
+
+
+def get_owner_reputations(
+    db: Session, owner_ids: set[int]
+) -> dict[int, dict]:
+    """Aggregate only published reviews for the supplied eligible owners."""
+    if not owner_ids:
+        return {}
+
+    result = {
+        owner_id: {"rating_avg": None, "rating_count": 0}
+        for owner_id in owner_ids
+    }
+
+    rows = (
+        db.query(
+            OwnerReview.owner_id,
+            func.avg(OwnerReview.rating),
+            func.count(OwnerReview.id),
+        )
+        .filter(
+            OwnerReview.owner_id.in_(owner_ids),
+            owner_review_visible(),
+        )
+        .group_by(OwnerReview.owner_id)
+        .all()
+    )
+
+    for owner_id, average, count in rows:
+        result[owner_id] = {
+            "rating_avg": round(float(average), 2),
+            "rating_count": int(count),
+        }
+
+    return result

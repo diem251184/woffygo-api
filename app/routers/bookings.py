@@ -649,7 +649,12 @@ def _eligible_available_bookings(
     return bookings
 
 
-@router.get("/available", response_model=list[BookingResponse], response_model_exclude={"__all__": {"platform_fee", "price_total"}})
+class RadarBookingResponse(BookingResponse):
+    owner_rating_avg: float | None
+    owner_rating_count: int
+
+
+@router.get("/available", response_model=list[RadarBookingResponse], response_model_exclude={"__all__": {"platform_fee", "price_total"}})
 def list_available(
     service_type: ServiceType = Query(default=ServiceType.WALK),
     current_user: User = Depends(require_role(UserRole.WALKER)),
@@ -659,11 +664,18 @@ def list_available(
         service_type, current_user, db
     )
 
+    from app.services.reviews import get_owner_reputations
+    reputations = get_owner_reputations(
+        db, {booking.owner_id for booking in bookings}
+    )
+
     from app.services.bookings import get_platform_fee_rate
     from decimal import Decimal
     fee_rate = get_platform_fee_rate()
     for b in bookings:
         _attach_extra_fields(db, b)
+        b.owner_rating_avg = reputations[b.owner_id]["rating_avg"]
+        b.owner_rating_count = reputations[b.owner_id]["rating_count"]
         # Calcular ganancia estimada para mostrar en el radar antes de aceptar
         fee = (b.price_total * fee_rate).quantize(Decimal("0.01"))
         b.provider_earnings = b.price_total - fee
@@ -3472,3 +3484,484 @@ def _append_walk_early_review_event(
             created_at=decided_at,
         )
     )
+
+
+
+
+# Independent care records for pedestrian WALK services.
+from typing import Literal as WalkCareLiteral
+
+from pydantic import (
+    AwareDatetime as WalkCareAwareDatetime,
+    UUID4 as WalkCareUUID4,
+    ConfigDict as WalkCareConfigDict,
+    field_validator as walk_care_field_validator,
+)
+
+from app.core.deps import get_current_user as get_walk_care_current_user
+from app.services.walk_care import (
+    WalkCareError,
+    list_care_events,
+    record_care_event,
+)
+
+
+class WalkCareEventInput(BaseModel):
+    model_config = WalkCareConfigDict(extra="forbid")
+
+    event_id: WalkCareUUID4
+    kind: WalkCareLiteral["WATER", "PEE", "POOP", "REST"]
+    occurred_at: WalkCareAwareDatetime
+
+    @walk_care_field_validator("occurred_at", mode="before")
+    @classmethod
+    def parse_timestamp(cls, value):
+        if (
+            type(value) is not str
+            or len(value) > 40
+            or "T" not in value
+        ):
+            raise ValueError("Fecha ISO 8601 requerida")
+
+        parsed = datetime.fromisoformat(value)
+
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise ValueError("Zona horaria requerida")
+
+        return parsed
+
+
+class WalkCareEventOutput(BaseModel):
+    event_id: WalkCareUUID4
+    kind: WalkCareLiteral["WATER", "PEE", "POOP", "REST"]
+    occurred_at: WalkCareAwareDatetime
+    received_at: WalkCareAwareDatetime
+
+
+class WalkCareSummaryResponse(BaseModel):
+    booking_id: int
+    events: list[WalkCareEventOutput]
+
+
+@router.get(
+    "/{booking_id}/walk-summary",
+    response_model=WalkCareSummaryResponse,
+)
+def get_walk_care_summary(
+    booking_id: int,
+    current_user: User = Depends(get_walk_care_current_user),
+    db: Session = Depends(get_db),
+):
+    if current_user.role == UserRole.OWNER:
+        participant = Booking.owner_id
+    elif current_user.role == UserRole.WALKER:
+        participant = Booking.provider_id
+    else:
+        raise HTTPException(
+            status_code=404,
+            detail="Paseo no disponible",
+        )
+
+    booking = (
+        db.query(Booking)
+        .filter(
+            Booking.id == booking_id,
+            Booking.service_type == ServiceType.WALK,
+            participant == current_user.id,
+        )
+        .one_or_none()
+    )
+
+    try:
+        rows = list_care_events(
+            db, booking, current_user.id, current_user.role
+        )
+    except WalkCareError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=exc.detail,
+        ) from exc
+
+    return {
+        "booking_id": booking_id,
+        "events": rows,
+    }
+
+
+@router.post(
+    "/{booking_id}/walk-summary/events",
+    response_model=WalkCareEventOutput,
+)
+def create_walk_care_event(
+    booking_id: int,
+    payload: WalkCareEventInput,
+    current_user: User = Depends(require_role(UserRole.WALKER)),
+    db: Session = Depends(get_db),
+):
+    try:
+        booking = (
+            db.query(Booking)
+            .filter(
+                Booking.id == booking_id,
+                Booking.service_type == ServiceType.WALK,
+                Booking.provider_id == current_user.id,
+            )
+            .with_for_update()
+            .one_or_none()
+        )
+
+        result = record_care_event(
+            db,
+            booking,
+            current_user.id,
+            current_user.role,
+            payload.event_id,
+            payload.kind,
+            payload.occurred_at,
+        )
+
+        db.commit()
+        return result
+
+    except WalkCareError as exc:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=exc.detail,
+        ) from exc
+
+    except Exception:
+        db.rollback()
+        raise
+
+
+
+# Private WALK photographic records.
+from datetime import datetime as _PhotoDatetime
+from re import fullmatch as _photo_fullmatch
+
+from fastapi import Request as _PhotoRequest
+from fastapi import Response as _PhotoResponse
+from starlette.datastructures import UploadFile as _PhotoUploadFile
+from starlette.concurrency import run_in_threadpool as _photo_threadpool
+
+from pydantic import (
+    BaseModel as _PhotoModel,
+    ConfigDict as _PhotoConfig,
+    UUID4 as _PhotoUUID4,
+    AwareDatetime as _PhotoAwareDatetime,
+)
+
+from app.services import walk_photos as _private_walk_photos
+from app.services.walk_care import WalkCareError as _PhotoCareError
+
+
+class PrivateWalkPhotoReceipt(_PhotoModel):
+    model_config = _PhotoConfig(extra="forbid")
+    photo_id: _PhotoUUID4
+    captured_at: _PhotoAwareDatetime
+    received_at: _PhotoAwareDatetime
+
+
+class PrivateWalkPhotoList(_PhotoModel):
+    model_config = _PhotoConfig(extra="forbid")
+    booking_id: int
+    photos: list[PrivateWalkPhotoReceipt]
+
+
+class PrivateWalkPhotoAccess(_PhotoModel):
+    model_config = _PhotoConfig(extra="forbid")
+    url: str
+    expires_in: int
+
+
+_PHOTO_ERROR_HEADERS = {"Cache-Control": "private, no-store"}
+
+
+def _photo_http_error(code, detail):
+    return HTTPException(
+        status_code=code,
+        detail=detail,
+        headers=_PHOTO_ERROR_HEADERS,
+    )
+
+
+def _photo_no_cache(response):
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["Pragma"] = "no-cache"
+
+
+def _photo_role(user):
+    return str(getattr(user.role, "value", user.role)).lower()
+
+
+def _photo_booking(db, booking_id, actor_id, role, lock=False):
+    if role == "owner" and not lock:
+        scope = Booking.owner_id == actor_id
+    elif role == "walker":
+        scope = Booking.provider_id == actor_id
+    else:
+        raise _photo_http_error(403, "Acceso no autorizado.")
+
+    query = db.query(Booking).filter(
+        Booking.id == booking_id,
+        scope,
+    )
+
+    if lock:
+        query = query.with_for_update()
+
+    booking = query.first()
+
+    if booking is None:
+        raise _photo_http_error(404, "Paseo no disponible.")
+
+    return booking
+
+
+async def _parse_private_walk_photo(request):
+    content_type = request.headers.get("content-type", "")
+
+    if content_type.split(";", 1)[0].strip().lower() != "multipart/form-data":
+        raise _photo_http_error(415, "Formato de solicitud no admitido.")
+
+    max_body = _private_walk_photos.MAX_BYTES + 65536
+    declared = request.headers.get("content-length")
+
+    if declared is not None:
+        try:
+            declared_size = int(declared)
+        except (ValueError, TypeError):
+            raise _photo_http_error(400, "Tamano de solicitud invalido.")
+
+        if declared_size < 0:
+            raise _photo_http_error(400, "Tamano de solicitud invalido.")
+
+        if declared_size > max_body:
+            raise _photo_http_error(413, "Solicitud demasiado grande.")
+
+    body = bytearray()
+
+    try:
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > max_body:
+                raise _photo_http_error(413, "Solicitud demasiado grande.")
+            body.extend(chunk)
+    except HTTPException:
+        raise
+    except Exception:
+        raise _photo_http_error(400, "Carga incompleta.") from None
+
+    if declared is not None and len(body) != declared_size:
+        raise _photo_http_error(400, "Carga incompleta.")
+
+    sent = False
+
+    async def receive():
+        nonlocal sent
+        if sent:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        sent = True
+        return {
+            "type": "http.request",
+            "body": bytes(body),
+            "more_body": False,
+        }
+
+    bounded_request = _PhotoRequest(request.scope, receive=receive)
+
+    try:
+        async with bounded_request.form(max_files=1, max_fields=2) as form:
+            entries = list(form.multi_items())
+
+            if (
+                len(entries) != 3
+                or {name for name, _ in entries}
+                != {"photo", "photo_id", "captured_at"}
+            ):
+                raise _photo_http_error(422, "Campos fotograficos invalidos.")
+
+            values = dict(entries)
+
+            photo = values["photo"]
+            photo_id = values["photo_id"]
+            captured_raw = values["captured_at"]
+
+            if not isinstance(photo, _PhotoUploadFile):
+                raise _photo_http_error(422, "Archivo requerido.")
+
+            if (
+                not isinstance(photo_id, str)
+                or len(photo_id) != 36
+                or not isinstance(captured_raw, str)
+                or len(captured_raw) > 40
+                or not _photo_fullmatch(
+                    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}"
+                    r"(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})",
+                    captured_raw,
+                )
+            ):
+                raise _photo_http_error(422, "Identidad u hora invalida.")
+
+            try:
+                identifier = _private_walk_photos.normalize_photo_id(photo_id)
+                captured = _PhotoDatetime.fromisoformat(
+                    captured_raw.replace("Z", "+00:00")
+                )
+                captured = _private_walk_photos.utc(captured)
+            except (
+                ValueError,
+                _private_walk_photos.WalkPhotoError,
+            ):
+                raise _photo_http_error(422, "Identidad u hora invalida.") from None
+
+            mime = (photo.content_type or "").split(";", 1)[0].strip().lower()
+
+            if mime not in _private_walk_photos.ALLOWED_MIME:
+                raise _photo_http_error(415, "Formato fotografico no admitido.")
+
+            data = await photo.read(_private_walk_photos.MAX_BYTES + 1)
+
+            if not data or len(data) > _private_walk_photos.MAX_BYTES:
+                raise _photo_http_error(413, "Tamano fotografico invalido.")
+
+            return identifier, captured, data, mime
+
+    except HTTPException:
+        raise
+    except Exception:
+        raise _photo_http_error(400, "Carga fotografica invalida.") from None
+
+
+def _write_private_walk_photo(
+    db, booking_id, actor_id, role, identifier, captured, data, mime
+):
+    try:
+        booking = _photo_booking(
+            db, booking_id, actor_id, role, lock=True
+        )
+
+        result = _private_walk_photos.record_photo(
+            db, booking, actor_id, role,
+            identifier, captured, data, mime,
+        )
+
+        db.commit()
+        return result
+
+    except (_private_walk_photos.WalkPhotoError, _PhotoCareError) as exc:
+        db.rollback()
+        raise _photo_http_error(exc.status_code, exc.detail) from None
+
+    except HTTPException:
+        db.rollback()
+        raise
+
+    except Exception:
+        db.rollback()
+        raise _photo_http_error(
+            503, "No se pudo registrar la fotografia."
+        ) from None
+
+
+@router.post(
+    "/{booking_id}/walk-summary/photos",
+    response_model=PrivateWalkPhotoReceipt,
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "multipart/form-data": {
+                    "schema": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["photo_id", "captured_at", "photo"],
+                        "properties": {
+                            "photo_id": {"type": "string", "format": "uuid"},
+                            "captured_at": {"type": "string", "format": "date-time"},
+                            "photo": {"type": "string", "format": "binary"},
+                        },
+                    }
+                }
+            },
+        }
+    },
+)
+async def upload_private_walk_photo(
+    booking_id: int,
+    request: _PhotoRequest,
+    response: _PhotoResponse,
+    user=Depends(require_role(UserRole.WALKER)),
+    db=Depends(get_db),
+):
+    _photo_no_cache(response)
+    role = _photo_role(user)
+
+    if role != "walker":
+        raise _photo_http_error(403, "Acceso no autorizado.")
+
+    actor_id = user.id
+
+    identifier, captured, data, mime = await _parse_private_walk_photo(
+        request
+    )
+
+    return await _photo_threadpool(
+        _write_private_walk_photo,
+        db, booking_id, actor_id, role,
+        identifier, captured, data, mime,
+    )
+
+
+@router.get(
+    "/{booking_id}/walk-summary/photos",
+    response_model=PrivateWalkPhotoList,
+)
+def list_private_walk_photos(
+    booking_id: int,
+    response: _PhotoResponse,
+    user=Depends(get_walk_care_current_user),
+    db=Depends(get_db),
+):
+    _photo_no_cache(response)
+    role = _photo_role(user)
+
+    try:
+        booking = _photo_booking(db, booking_id, user.id, role)
+
+        return {
+            "booking_id": booking_id,
+            "photos": _private_walk_photos.list_photos(
+                db, booking, user.id, role
+            ),
+        }
+
+    except (_private_walk_photos.WalkPhotoError, _PhotoCareError) as exc:
+        raise _photo_http_error(exc.status_code, exc.detail) from None
+
+
+@router.get(
+    "/{booking_id}/walk-summary/photos/{photo_id}/temporary-url",
+    response_model=PrivateWalkPhotoAccess,
+)
+def get_private_walk_photo_access(
+    booking_id: int,
+    photo_id: _PhotoUUID4,
+    response: _PhotoResponse,
+    user=Depends(get_walk_care_current_user),
+    db=Depends(get_db),
+):
+    _photo_no_cache(response)
+    role = _photo_role(user)
+
+    try:
+        booking = _photo_booking(db, booking_id, user.id, role)
+
+        return _private_walk_photos.temporary_photo_url(
+            db, booking, user.id, role, photo_id
+        )
+
+    except (_private_walk_photos.WalkPhotoError, _PhotoCareError) as exc:
+        raise _photo_http_error(exc.status_code, exc.detail) from None

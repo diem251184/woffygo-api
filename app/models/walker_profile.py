@@ -7,6 +7,11 @@ from geoalchemy2 import Geography
 from app.core.database import Base
 
 
+from sqlalchemy import select, func
+from sqlalchemy.orm import column_property
+from app.models.review import Review, provider_review_visible
+
+
 class WalkerProfile(Base):
     __tablename__ = "walker_profiles"
 
@@ -32,7 +37,21 @@ class WalkerProfile(Base):
     last_location_update: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
-    rating_avg: Mapped[Decimal] = mapped_column(Numeric(3, 2), nullable=False, default=0)
+    _rating_avg_legacy: Mapped[Decimal] = mapped_column(
+        "rating_avg", Numeric(3, 2), nullable=False, default=0
+    )
+
+    rating_avg: Mapped[Decimal] = column_property(
+        select(
+            func.coalesce(func.round(func.avg(Review.rating), 2), 0)
+        )
+        .where(
+            Review.walker_id == user_id,
+            provider_review_visible(),
+        )
+        .correlate_except(Review)
+        .scalar_subquery()
+    )
     total_walks: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
